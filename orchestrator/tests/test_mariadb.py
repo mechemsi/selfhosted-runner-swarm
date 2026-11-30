@@ -193,6 +193,26 @@ class TestHistoryAndRetention:
         assert [row["event"] for row in store.dashboard_events(2)] == [failure, EVENT_SPAWN]
         assert store.event_counts_since(1)[failure] == 3
 
+    @pytest.mark.parametrize(
+        ("other_pool", "other_reason"),
+        [("Personal-alpha", "owner/alpha"), ("personal-alpha", "owner/Alpha")],
+    )
+    def test_dashboard_coalesces_only_identical_inspection_failures(
+        self, store: Store, other_pool: str, other_reason: str
+    ) -> None:
+        failure = EVENT_REPOSITORY_INSPECTION_FAILED
+        store.record_event(failure, pool="personal-alpha", reason="owner/alpha")
+        store.record_event(EVENT_SPAWN, pool="healthy")
+        store.record_event(failure, pool=other_pool, reason=other_reason)
+        store.record_event(failure, pool="personal-alpha", reason="owner/alpha")
+
+        assert [(row["pool"], row["reason"]) for row in store.dashboard_events(3)] == [
+            ("personal-alpha", "owner/alpha"),
+            (other_pool, other_reason),
+            ("healthy", ""),
+        ]
+        assert store.event_counts_since(24)[failure] == 3
+
 
 class TestDegradation:
     def test_unreachable_server_returns_none_rather_than_raising(self) -> None:

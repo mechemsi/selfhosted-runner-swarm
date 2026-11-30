@@ -210,10 +210,12 @@ class Store:
     def dashboard_events(self, limit: int) -> list[dict[str, Any]]:
         """Keep the latest copy of each inspection failure in the dashboard feed."""
         failure = EVENT_REPOSITORY_INSPECTION_FAILED
+        # MariaDB's default collation can group distinct pool names and reasons together.
+        group_key = "BINARY pool, BINARY reason" if self.is_mariadb else "pool, reason"
         rows = self._read(
             "SELECT ts, pool, container, event, reason FROM runner_events"
             " WHERE event <> ? OR id IN ("
-            "SELECT MAX(id) FROM runner_events WHERE event = ? GROUP BY pool, reason"
+            f"SELECT MAX(id) FROM runner_events WHERE event = ? GROUP BY {group_key}"
             ") ORDER BY id DESC LIMIT ?",
             (failure, failure, limit),
         )

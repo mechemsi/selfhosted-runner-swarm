@@ -359,11 +359,11 @@ If a GitHub runner inspection fails, the other repositories can still scale. The
 repository's running containers count toward `max_runners`. If Docker cannot confirm the
 running count, RORCH defers provisioning for that personal pool until the next tick.
 
-The dashboard Events table shows the latest copy of each `repository_inspection_failed` event
-with the repository name. `/api/events` retains the full event history, and `/metrics` counts
-each failure in `rorch_events_24h{event="repository_inspection_failed"}`. For runner listing
-failures, check the matching GitHub API error in the orchestrator logs for the HTTP status and
-response message.
+The dashboard Events table keeps the newest `repository_inspection_failed` event for each
+exact pool name and reason before applying its 25-row limit. `/api/events` retains the full
+event history, and `/metrics` counts each failure in
+`rorch_events_24h{event="repository_inspection_failed"}`. For runner listing failures, check the
+matching GitHub API error in the orchestrator logs for the HTTP status and response message.
 
 ### Pools tick independently
 
