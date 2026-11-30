@@ -1,3 +1,9 @@
+## [1.6.3](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.2...v1.6.3) (2026-11-30)
+
+### Bug Fixes
+
+* **dashboard:** preserve distinct inspection failures (CF-118) ([#60](https://github.com/mechemsi/selfhosted-runner-swarm/issues/60)) ([50a808a](https://github.com/mechemsi/selfhosted-runner-swarm/commit/50a808ad80b2e676f815e463cc62c14a2511e4a0))
+
 ## [1.6.2](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.1...v1.6.2) (2026-11-26)
 
 ### Bug Fixes
