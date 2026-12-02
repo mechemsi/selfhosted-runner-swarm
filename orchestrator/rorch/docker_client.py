@@ -21,6 +21,8 @@ from rorch.config import PoolConfig
 from rorch.errors import DockerInventoryError
 from rorch.protocols import ContainerInfo
 from rorch.store import (
+    EVENT_AGED_BUSY_KILL,
+    EVENT_AGED_BUSY_SPARED,
     EVENT_AGED_KILL,
     EVENT_EXIT,
     EVENT_MANUAL_STOP,
@@ -34,6 +36,7 @@ from rorch.version import expand_image
 log = logging.getLogger(__name__)
 
 MAX_DOCKER_CLEANUP_WORKERS = 4
+BUSY_RUNNER_MAX_MINUTES = 360
 
 # The orchestrator's own container shares the gh-runner- prefix, so the global
 # sweeps below would otherwise match (and the aged reaper would kill) it.
@@ -168,6 +171,8 @@ class DockerClient:
         self._main_jit_config = main_jit_config
         self._build_lock = threading.Lock()
         self._build_retry_at: dict[str, float] = {}
+        self._aged_uninspected: set[str] = set()
+        self._aged_busy_spared: set[str] = set()
         self._store = store
 
     def _record(self, event: str, container: str = "", pool: str = "", reason: str = "") -> None:
@@ -323,7 +328,7 @@ class DockerClient:
         accepted job). This is ground truth that GitHub's online/busy flags are
         not: under heavy load GitHub reports working runners offline.
         Gitea: gitea-runner is PID 1 and a job shows as any other process beside it.
-        ponytail: a gap between two steps reads as idle; only stuck reaping uses this.
+        A gap between two Gitea steps can read as idle.
         None when Docker cannot say. `docker top` reads the host process table;
         nothing is executed inside.
         """
@@ -405,19 +410,12 @@ class DockerClient:
     def cleanup_aged(
         self, prefix: str, max_minutes: int, exclude: frozenset[str] = frozenset()
     ) -> None:
-        """Kill runner containers older than max_minutes, regardless of state.
-
-        Backstop for leaks the ephemeral-exit and stuck reapers miss: idle runners
-        over-provisioned during a burst that never got a job (so they never hit the
-        --once exit), and jobs that hung after coming online.
-        # ponytail: hard wall-clock ceiling, not idle-time. Set it above your
-        # longest job or it aborts real work; per-pool ceiling if one pool needs
-        # longer. Coarser fix than true desired-vs-running scale-down, but catches
-        # every leak class with one number.
-        """
+        """Reap idle runners at max_minutes and busy runners at a separate hard ceiling."""
         if max_minutes <= 0:
+            self._aged_uninspected.clear()
+            self._aged_busy_spared.clear()
             return
-        out, _ = self._capture(
+        out, code = self._capture(
             [
                 "ps",
                 "--filter",
@@ -426,13 +424,11 @@ class DockerClient:
                 "{{.Names}}\t{{.RunningFor}}",
             ]
         )
-        if not out:
+        if code != 0:
             return
 
-        to_kill: list[str] = []
-        for line in out.split("\n"):
-            if not line:
-                continue
+        candidates: dict[str, float] = {}
+        for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) != 2:
                 continue
@@ -440,29 +436,56 @@ class DockerClient:
             if name in exclude:
                 continue
             minutes = _parse_running_minutes(running_for)
-            if minutes is None or minutes < max_minutes:
-                continue
-            log.warning(
-                "  ⏰ Aged: %s (alive %s, exceeds %dm ceiling)", name, running_for, max_minutes
-            )
-            to_kill.append(name)
+            if minutes is not None and minutes >= min(max_minutes, BUSY_RUNNER_MAX_MINUTES):
+                candidates[name] = minutes
 
-        if not to_kill:
-            return
+        self._aged_uninspected.intersection_update(candidates)
+        self._aged_busy_spared.intersection_update(candidates)
+        to_kill: list[tuple[str, str, str]] = []
+        for name, minutes in candidates.items():
+            removal = self._aged_removal(name, minutes, max_minutes)
+            if removal is not None:
+                to_kill.append((name, *removal))
+        self._run_parallel(self._kill_aged, to_kill, timeout=15)
 
-        log.info("  Killing %d aged container(s) in parallel", len(to_kill))
+    def _aged_removal(self, name: str, minutes: float, idle_limit: int) -> tuple[str, str] | None:
+        running_job = self.has_running_job(name)
+        if running_job is not None or minutes < idle_limit:
+            self._aged_uninspected.discard(name)
 
-        def kill(name: str) -> None:
-            self._capture(["rm", "-f", "-v", name])
-            log.info("  💀  Killed aged %s", name)
-            self._record(
+        if running_job is True:
+            if minutes >= BUSY_RUNNER_MAX_MINUTES:
+                return EVENT_AGED_BUSY_KILL, f"exceeded {BUSY_RUNNER_MAX_MINUTES}m busy ceiling"
+            if name not in self._aged_busy_spared:
+                reason = f"running a job past the {idle_limit}m idle ceiling"
+                log.info("Aged: sparing %s, %s", name, reason)
+                self._record(
+                    EVENT_AGED_BUSY_SPARED, container=name, pool=self._pool_of(name), reason=reason
+                )
+                self._aged_busy_spared.add(name)
+            return None
+
+        if minutes < idle_limit:
+            return None
+        if running_job is False:
+            return EVENT_AGED_KILL, f"exceeded {idle_limit}m lifetime ceiling"
+        if name in self._aged_uninspected:
+            return (
                 EVENT_AGED_KILL,
-                container=name,
-                pool=self._pool_of(name),
-                reason=f"exceeded {max_minutes}m lifetime ceiling",
+                f"exceeded {idle_limit}m ceiling with two failed process inspections",
             )
+        self._aged_uninspected.add(name)
+        log.info("Aged: sparing %s for one tick after a failed process inspection", name)
+        return None
 
-        self._run_parallel(kill, to_kill, timeout=15)
+    def _kill_aged(self, removal: tuple[str, str, str]) -> None:
+        name, event, reason = removal
+        _, code = self._capture(["rm", "-f", "-v", name])
+        if code != 0:
+            log.warning("Could not remove aged runner %s: %s", name, reason)
+            return
+        log.warning("Killed aged runner %s: %s", name, reason)
+        self._record(event, container=name, pool=self._pool_of(name), reason=reason)
 
     def cleanup_ci_containers(
         self,

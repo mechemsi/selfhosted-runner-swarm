@@ -14,11 +14,10 @@
 # 0 = unlimited.
 max_total_runners: 0
 
-# Backstop: kill any runner container older than this many minutes, whatever its
-# state. Reaps leaks the ephemeral-exit and stuck reapers miss — idle runners
-# over-provisioned during a burst that never got a job, and jobs that hung after
-# coming online. Set it ABOVE your longest expected job or it will abort real
-# work. 0 = disabled.
+# Backstop: reap idle runner containers after this many minutes of container age.
+# Busy runners have a separate 360-minute container age limit. If process
+# inspection fails at the idle limit, the reaper gives it one tick to recover.
+# 0 = disable both age limits.
 max_runner_lifetime: 0
 
 # Containers a CI job starts through the host Docker socket (its `services:`,

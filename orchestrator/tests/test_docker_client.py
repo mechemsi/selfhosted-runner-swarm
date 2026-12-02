@@ -205,6 +205,87 @@ class TestCleanupAged:
         client.cleanup_aged("gh-runner", 60, exclude=frozenset({"gh-runner-orchestrator"}))
         assert removed == ["gh-runner-tt-aaaaaaaa"]
 
+    @pytest.mark.parametrize(
+        ("age", "process", "idle_limit", "event", "removed"),
+        [
+            pytest.param("31 minutes", "Runner.Listener", 30, "aged_kill", True, id="idle"),
+            pytest.param("31 minutes", "Runner.Worker", 30, "aged_busy_spared", False, id="busy"),
+            pytest.param("6 hours", "Runner.Worker", 30, "aged_busy_kill", True, id="busy-ceiling"),
+            pytest.param("7 hours", "Runner.Worker", 480, "aged_busy_kill", True, id="own-limit"),
+            pytest.param("7 hours", "Runner.Listener", 480, None, False, id="long-idle-limit"),
+        ],
+    )
+    def test_age_policy_checks_for_a_job(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        age: str,
+        process: str,
+        idle_limit: int,
+        event: str | None,
+        removed: bool,
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        remove_command = ["rm", "-f", "-v", name]
+        commands: list[list[str]] = []
+
+        def fake_capture(args: list[str]) -> tuple[str, int]:
+            commands.append(args)
+            if args[0] == "ps":
+                return ("" if remove_command in commands else f"{name}\t{age}"), 0
+            if args[0] == "top":
+                return f"UID PID CMD\n1000 2 /bin/{process}", 0
+            return "", 0
+
+        store = Store(":memory:")
+        client = DockerClient(store=store)
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", idle_limit)
+        client.cleanup_aged("gh-runner", idle_limit)
+
+        assert [args for args in commands if args[0] == "rm"] == (
+            [remove_command] if removed else []
+        )
+        assert [(row["event"], row["container"]) for row in store.recent_events()] == (
+            [(event, name)] if event else []
+        )
+        assert [args for args in commands if args[0] == "top"] == [["top", name]] * (
+            1 if removed else 2
+        )
+        store.close()
+
+    @pytest.mark.parametrize(
+        ("next_top", "removed"),
+        [
+            pytest.param(("", 1), True, id="inspection-still-fails"),
+            pytest.param(("UID PID CMD\n1000 2 /bin/Runner.Listener", 0), True, id="idle"),
+            pytest.param(("UID PID CMD\n1000 2 /bin/Runner.Worker", 0), False, id="busy"),
+        ],
+    )
+    def test_rechecks_runner_after_process_inspection_fails(
+        self, monkeypatch: pytest.MonkeyPatch, next_top: tuple[str, int], removed: bool
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        removals: list[str] = []
+        top_results = iter([("", 1), next_top])
+
+        def fake_capture(args: list[str]) -> tuple[str, int]:
+            if args[0] == "ps":
+                return f"{name}\t31 minutes", 0
+            if args[0] == "top":
+                return next(top_results)
+            if args[0] == "rm":
+                removals.append(args[-1])
+            return "", 0
+
+        client = DockerClient()
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", 30)
+        assert removals == []
+
+        client.cleanup_aged("gh-runner", 30)
+        assert removals == ([name] if removed else [])
+        assert next(top_results, None) is None
+
     def test_disabled_when_zero(self, monkeypatch: pytest.MonkeyPatch) -> None:
         removed: list[str] = []
         captured: list[str] = []

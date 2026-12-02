@@ -401,7 +401,7 @@ counts or deregisters the other's runners), `queued_min_age: 120` and `min_idle:
 and a `max_total_runners` that fits the host. Workflows change nothing. It starts runners only for
 jobs the first host left waiting that long, so `queued_min_age` must exceed its normal start-up time.
 Both hosts share a token's request budget. A job can still be taken by a first-host runner just as
-the overflow runner starts; that spare takes the next job or ends at `max_runner_lifetime`.
+the overflow runner starts. The spare can take the next job until it reaches `max_runner_lifetime`.
 
 Two or more hosts can instead run as **equal peers** with a `federation:` block (see
 `example.config.yml` and [ADR 002](claudedocs/decisions/002-peer-federation-split-not-leader.md)).
@@ -667,6 +667,18 @@ With federation on and a fresh peer, `queued` is this host's share of the queue 
 - Never exceeds `max_runners`
 - Runners auto-deregister after completing one job
 
+### Runner age limits
+
+When `max_runner_lifetime` is positive, RORCH reaps idle runners at that age in minutes.
+Busy runners have a separate 360-minute limit. Both limits use the container's age.
+If Docker cannot inspect an old runner's processes, RORCH gives it one tick to recover.
+A second failed inspection past the idle limit triggers removal. Set `max_runner_lifetime`
+to `0` to disable both age limits.
+
+`/api/events` records `aged_busy_spared` when an aged runner is first spared for running
+a job, `aged_busy_kill` when a busy runner reaches its limit, and `aged_kill` for other
+age-based removals.
+
 ## Project structure
 
 ```
@@ -697,8 +709,8 @@ rorch/
   (default 8) is killed, unless a `Runner.Worker` process is alive in it (checked with
   `docker top`; the listener only forks a worker for an accepted job). Under heavy load GitHub
   can report working runners offline, so GitHub's flags alone are not trusted to kill.
-- If Docker cannot list a container's processes, it is spared for that tick;
-  `max_runner_lifetime` stays the backstop.
+- If Docker cannot list a container's processes, stuck cleanup skips it for that tick.
+  The [runner age limits](#runner-age-limits) are the backstop.
 - Slow registration (busy host, slow network, rate-limited APIs) needs a higher `stuck_timeout`,
   per pool or under `defaults`
 - Check orchestrator logs for "Stuck" (killed) and "sparing it" (protected) messages
