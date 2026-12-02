@@ -157,10 +157,39 @@ class TestJobDetection:
             (LISTENER + "\n1000 12 10 0 00:00 ? 00:00 bin/Runner.Worker spawn", True),
         ],
     )
-    def test_has_running_job(self, top: str, expected: bool) -> None:
+    def test_has_running_job(
+        self, monkeypatch: pytest.MonkeyPatch, top: str, expected: bool
+    ) -> None:
         client = DockerClient()
-        client._capture = MagicMock(return_value=(top, 0))  # type: ignore[method-assign]
+        capture = MagicMock(side_effect=[(top, 0), ("waiting", 0)])
+        monkeypatch.setattr(client, "_capture", capture)
         assert client.has_running_job("c") is expected
+
+    @pytest.mark.parametrize(
+        ("age", "registration", "removed"),
+        [
+            pytest.param("31 minutes", "assigned", False, id="between-steps"),
+            pytest.param("31 minutes", "waiting", True, id="idle"),
+            pytest.param("6 hours", "assigned", True, id="busy-ceiling"),
+        ],
+    )
+    def test_aged_daemon_only_runner(
+        self, monkeypatch: pytest.MonkeyPatch, age: str, registration: str, removed: bool
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        capture = MagicMock(
+            side_effect=[(f"{name}\t{age}", 0), (IDLE, 0), (registration, 0), ("", 0)]
+        )
+        client = DockerClient()
+        monkeypatch.setattr(client, "_capture", capture)
+
+        client.cleanup_aged("gh-runner", 30)
+
+        commands = [call.args[0] for call in capture.call_args_list]
+        assert commands[2][0] == "exec"
+        assert [args for args in commands if args[0] == "rm"] == (
+            [["rm", "-f", "-v", name]] if removed else []
+        )
 
 
 class TestAccountTokenStaysOut:

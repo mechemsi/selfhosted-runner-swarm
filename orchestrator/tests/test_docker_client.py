@@ -3,6 +3,7 @@
 
 """Tests for Docker client helpers."""
 
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -188,7 +189,7 @@ class TestCleanupAged:
     )
 
     def _client(self, monkeypatch: pytest.MonkeyPatch, removed: list[str]) -> DockerClient:
-        def fake_capture(args: list[str]) -> tuple[str, int]:
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
                 return self._PS_OUTPUT, 0
             if args[0] == "rm":
@@ -228,7 +229,7 @@ class TestCleanupAged:
         remove_command = ["rm", "-f", "-v", name]
         commands: list[list[str]] = []
 
-        def fake_capture(args: list[str]) -> tuple[str, int]:
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             commands.append(args)
             if args[0] == "ps":
                 return ("" if remove_command in commands else f"{name}\t{age}"), 0
@@ -268,7 +269,7 @@ class TestCleanupAged:
         removals: list[str] = []
         top_results = iter([("", 1), next_top])
 
-        def fake_capture(args: list[str]) -> tuple[str, int]:
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
                 return f"{name}\t31 minutes", 0
             if args[0] == "top":
@@ -299,6 +300,58 @@ class TestCleanupAged:
         client.cleanup_aged("gh-runner", 0)
         assert captured == []  # no docker call at all when disabled
         assert removed == []
+
+    def test_checks_job_after_waiting_for_a_removal_worker(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        idle = "gh-runner-tt-aaaaaaaa"
+        assigned = "gh-runner-tt-bbbbbbbb"
+        removed: list[str] = []
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            if args[0] == "ps":
+                return f"{idle}\t31 minutes\n{assigned}\t31 minutes", 0
+            if args[0] == "top":
+                process = "Runner.Worker" if args[1] == assigned and idle in removed else "idle"
+                return f"UID PID CMD\n1000 2 {process}", 0
+            assert args[0] == "rm"
+            removed.append(args[-1])
+            return "", 0
+
+        client = DockerClient()
+        monkeypatch.setattr(docker_client, "MAX_DOCKER_CLEANUP_WORKERS", 1)
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", 30)
+
+        assert removed == [idle]
+
+    def test_inspection_timeout_enters_aged_retry_policy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        timeouts: list[float | None] = []
+        removed: list[str] = []
+
+        def fake_run(
+            cmd: list[str], *, capture_output: bool, text: bool, timeout: float | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[1] == "ps":
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}\t31 minutes")
+            if cmd[1] == "top":
+                timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(cmd, timeout or 0)
+            assert cmd[1] == "rm"
+            removed.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        client = DockerClient()
+        client.cleanup_aged("gh-runner", 30)
+        assert removed == []
+        client.cleanup_aged("gh-runner", 30)
+
+        assert removed == [name]
+        assert timeouts == [5, 5]
 
 
 class TestContainerDetails:
@@ -639,7 +692,7 @@ class TestCleanupStuck:
     }
 
     def _client(self, monkeypatch: pytest.MonkeyPatch, removed: list[str]) -> DockerClient:
-        def fake_capture(args: list[str]) -> tuple[str, int]:
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
                 return self._PS_OUTPUT, 0
             if args[0] == "top":
@@ -668,10 +721,10 @@ class TestCleanupStuck:
         client = self._client(monkeypatch, [])
         original = client._capture
 
-        def spying_capture(args: list[str]) -> tuple[str, int]:
+        def spying_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "top":
                 inspected.append(args[1])
-            return original(args)
+            return original(args, timeout=timeout)
 
         monkeypatch.setattr(client, "_capture", spying_capture)
         client.cleanup_stuck("gh-runner-tt", {"gh-runner-tt-online00"}, timeout_minutes=8)

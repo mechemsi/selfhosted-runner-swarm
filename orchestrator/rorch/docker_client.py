@@ -36,7 +36,9 @@ from rorch.version import expand_image
 log = logging.getLogger(__name__)
 
 MAX_DOCKER_CLEANUP_WORKERS = 4
+DOCKER_CLEANUP_COMMAND_TIMEOUT = 5
 BUSY_RUNNER_MAX_MINUTES = 360
+RUNNER_DIR = "/home/runner/actions-runner"
 
 # The orchestrator's own container shares the gh-runner- prefix, so the global
 # sweeps below would otherwise match (and the aged reaper would kill) it.
@@ -64,7 +66,7 @@ RUNTIME_GID = "runtime"
 # The runner agent's work dir: checkouts, node_modules and build output. Mounted
 # as tmpfs (pool.work_tmpfs_size) so CI churn stays off the host disk. Owned by
 # the image's `runner` user, assigned uid/gid 1000 in the runner Dockerfile.
-RUNNER_WORK_DIR = "/home/runner/actions-runner/_work"
+RUNNER_WORK_DIR = f"{RUNNER_DIR}/_work"
 RUNNER_UID = 1000
 RUNNER_GID = 1000
 
@@ -194,10 +196,14 @@ class DockerClient:
         return "-".join(parts[2:-1]) if len(parts) > 3 else ""
 
     @staticmethod
-    def _capture(args: list[str]) -> tuple[str, int]:
+    def _capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
         """Run docker command and capture output."""
         cmd = ["docker", *args]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log.warning("docker %s exceeded its %ss deadline", args[0], timeout)
+            return "", -1
         return r.stdout.strip(), r.returncode
 
     @staticmethod
@@ -327,19 +333,39 @@ class DockerClient:
         GitHub: a Runner.Worker process is alive (the listener forks one per
         accepted job). This is ground truth that GitHub's online/busy flags are
         not: under heavy load GitHub reports working runners offline.
-        Gitea: gitea-runner is PID 1 and a job shows as any other process beside it.
-        A gap between two Gitea steps can read as idle.
-        None when Docker cannot say. `docker top` reads the host process table;
-        nothing is executed inside.
+        Gitea: an ephemeral daemon removes its registration file when it receives
+        a job, before running any steps. The marker stays absent until exit.
+        Return None when Docker cannot inspect the runner.
         """
-        out, code = self._capture(["top", name])
+        out, code = self._capture(["top", name], timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT)
         if code != 0:
             return None
         if "Runner.Worker" in out:
             return True
         processes = out.splitlines()[1:]
         daemon = [line for line in processes if "gitea-runner daemon" in line]
-        return bool(daemon) and len(processes) > len(daemon)
+        if not daemon:
+            return False
+        if len(processes) > len(daemon):
+            return True
+        return self._gitea_job_assigned(name)
+
+    def _gitea_job_assigned(self, name: str) -> bool | None:
+        state, code = self._capture(
+            [
+                "exec",
+                "--workdir",
+                RUNNER_DIR,
+                name,
+                "sh",
+                "-c",
+                "if [ -f .runner ]; then echo waiting; else echo assigned; fi",
+            ],
+            timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT,
+        )
+        if code != 0:
+            return None
+        return {"assigned": True, "waiting": False}.get(state)
 
     def cleanup_stuck(self, prefix: str, online_names: set[str], timeout_minutes: int = 8) -> None:
         """Kill containers that never came online within the timeout.
@@ -422,7 +448,8 @@ class DockerClient:
                 f"name=^{prefix}-",
                 "--format",
                 "{{.Names}}\t{{.RunningFor}}",
-            ]
+            ],
+            timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT,
         )
         if code != 0:
             return
@@ -441,12 +468,13 @@ class DockerClient:
 
         self._aged_uninspected.intersection_update(candidates)
         self._aged_busy_spared.intersection_update(candidates)
-        to_kill: list[tuple[str, str, str]] = []
-        for name, minutes in candidates.items():
-            removal = self._aged_removal(name, minutes, max_minutes)
-            if removal is not None:
-                to_kill.append((name, *removal))
-        self._run_parallel(self._kill_aged, to_kill, timeout=15)
+
+        def reap(name: str) -> None:
+            self._reap_aged(name, candidates[name], max_minutes)
+
+        # Every Docker command here has a deadline. Finish the batch before
+        # another sweep can update the same inspection retry state.
+        self._run_parallel(reap, list(candidates), timeout=None)
 
     def _aged_removal(self, name: str, minutes: float, idle_limit: int) -> tuple[str, str] | None:
         running_job = self.has_running_job(name)
@@ -478,9 +506,12 @@ class DockerClient:
         log.info("Aged: sparing %s for one tick after a failed process inspection", name)
         return None
 
-    def _kill_aged(self, removal: tuple[str, str, str]) -> None:
-        name, event, reason = removal
-        _, code = self._capture(["rm", "-f", "-v", name])
+    def _reap_aged(self, name: str, minutes: float, idle_limit: int) -> None:
+        removal = self._aged_removal(name, minutes, idle_limit)
+        if removal is None:
+            return
+        event, reason = removal
+        _, code = self._capture(["rm", "-f", "-v", name], timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT)
         if code != 0:
             log.warning("Could not remove aged runner %s: %s", name, reason)
             return
@@ -886,7 +917,7 @@ class DockerClient:
         self._run_parallel(rm_vol, to_remove, timeout=15)
 
     @staticmethod
-    def _run_parallel[T](fn: Callable[[T], None], items: list[T], timeout: int = 15) -> None:
+    def _run_parallel[T](fn: Callable[[T], None], items: list[T], timeout: int | None = 15) -> None:
         """Run cleanup operations through a bounded worker pool."""
         if not items:
             return

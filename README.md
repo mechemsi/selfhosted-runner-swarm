@@ -671,6 +671,8 @@ With federation on and a fresh peer, `queued` is this host's share of the queue 
 
 When `max_runner_lifetime` is positive, RORCH reaps idle runners at that age in minutes.
 Busy runners have a separate 360-minute limit. Both limits use the container's age.
+Gitea's ephemeral runner consumes its registration when it accepts a job, so RORCH
+can identify assigned jobs even between steps.
 If Docker cannot inspect an old runner's processes, RORCH gives it one tick to recover.
 A second failed inspection past the idle limit triggers removal. Set `max_runner_lifetime`
 to `0` to disable both age limits.
