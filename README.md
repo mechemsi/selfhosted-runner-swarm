@@ -673,9 +673,10 @@ When `max_runner_lifetime` is positive, RORCH reaps idle runners at that age in 
 Busy runners have a separate 360-minute limit. Both limits use the container's age.
 Gitea's ephemeral runner consumes its registration when it accepts a job, so RORCH
 can identify assigned jobs even between steps.
-If Docker cannot inspect an old runner's processes, RORCH gives it one tick to recover.
-A second failed inspection past the idle limit triggers removal. Set `max_runner_lifetime`
-to `0` to disable both age limits.
+If Docker cannot inspect an old runner's processes, RORCH waits until its next inspection.
+A second failed inspection past the idle limit triggers removal. Each sweep checks up to
+four candidates and waits at most 15 seconds before network pruning can proceed.
+Set `max_runner_lifetime` to `0` to disable both age limits.
 
 `/api/events` records `aged_busy_spared` when an aged runner is first spared for running
 a job, `aged_busy_kill` when a busy runner reaches its limit, and `aged_kill` for other

@@ -4,10 +4,11 @@
 """Tests for Docker client helpers."""
 
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from typing import ClassVar
 
 import pytest
@@ -200,6 +201,13 @@ class TestCleanupAged:
         monkeypatch.setattr(client, "_capture", fake_capture)
         return client
 
+    @staticmethod
+    def _wait_for_events(client: DockerClient) -> None:
+        writer = client._aged_event_writer
+        if writer is not None:
+            writer.join(timeout=2)
+            assert not writer.is_alive()
+
     def test_kills_only_aged_and_not_excluded(self, monkeypatch: pytest.MonkeyPatch) -> None:
         removed: list[str] = []
         client = self._client(monkeypatch, removed)
@@ -242,6 +250,7 @@ class TestCleanupAged:
         monkeypatch.setattr(client, "_capture", fake_capture)
         client.cleanup_aged("gh-runner", idle_limit)
         client.cleanup_aged("gh-runner", idle_limit)
+        self._wait_for_events(client)
 
         assert [args for args in commands if args[0] == "rm"] == (
             [remove_command] if removed else []
@@ -352,6 +361,102 @@ class TestCleanupAged:
 
         assert removed == [name]
         assert timeouts == [5, 5]
+
+    def test_batch_rotates_past_busy_runners(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        names = [f"gh-runner-tt-{index}" for index in range(6)]
+        inspected: list[str] = []
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            if args[0] == "ps":
+                return "\n".join(f"{name}\t31 minutes" for name in names), 0
+            assert args[0] == "top"
+            inspected.append(args[1])
+            return "UID PID CMD\n1000 2 /bin/Runner.Worker", 0
+
+        client = DockerClient()
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", 30)
+        assert sorted(inspected) == names[:4]
+
+        client.cleanup_aged("gh-runner", 30)
+        assert sorted(inspected[4:]) == [*names[:2], *names[4:]]
+
+    def test_sweep_releases_lane_but_retains_retry_state_until_worker_finishes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        started = Event()
+        release = Event()
+        commands: list[str] = []
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            commands.append(args[0])
+            if args[0] == "ps":
+                return f"{name}\t31 minutes", 0
+            if args[0] == "top":
+                started.set()
+                assert release.wait(timeout=5)
+                return "", 1
+            return "", 0
+
+        client = DockerClient()
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        monkeypatch.setattr(docker_client, "AGED_CLEANUP_TIMEOUT", 0.25, raising=False)
+        with ThreadPoolExecutor(max_workers=1) as lane:
+            sweep = lane.submit(client.cleanup_aged, "gh-runner", 30)
+            try:
+                assert started.wait(timeout=2)
+                sweep.result(timeout=2)
+                client.prune_networks()
+                client.cleanup_aged("gh-runner", 30)
+                assert commands == ["ps", "top", "network"]
+            finally:
+                release.set()
+
+        assert not wait(client._aged_pending, timeout=2).not_done
+        client.cleanup_aged("gh-runner", 30)
+        assert commands == ["ps", "top", "network", "ps", "top", "rm"]
+
+    def test_stalled_event_write_does_not_delay_removing_other_runners(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        names = ["gh-runner-tt-aaaaaaaa", "gh-runner-tt-bbbbbbbb"]
+        removed: list[str] = []
+        writing = Event()
+        release = Event()
+        store = Store(":memory:")
+        record_event = store.record_event
+
+        def stalled_record(event: str, container: str, pool: str, reason: str) -> None:
+            writing.set()
+            assert release.wait(timeout=5)
+            record_event(event, container=container, pool=pool, reason=reason)
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            if args[0] == "ps":
+                return "\n".join(f"{name}\t31 minutes" for name in names), 0
+            if args[0] == "rm":
+                removed.append(args[-1])
+            return "", 0
+
+        client = DockerClient(store=store)
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        monkeypatch.setattr(store, "record_event", stalled_record)
+        monkeypatch.setattr(docker_client, "MAX_DOCKER_CLEANUP_WORKERS", 1)
+        with ThreadPoolExecutor(max_workers=1) as lane:
+            sweep = lane.submit(client.cleanup_aged, "gh-runner", 30)
+            try:
+                assert writing.wait(timeout=2)
+                sweep.result(timeout=2)
+                assert removed == names
+            finally:
+                release.set()
+
+        self._wait_for_events(client)
+        assert [(row["event"], row["container"]) for row in store.recent_events()] == [
+            ("aged_kill", name) for name in reversed(names)
+        ]
+        store.close()
 
 
 class TestContainerDetails:
