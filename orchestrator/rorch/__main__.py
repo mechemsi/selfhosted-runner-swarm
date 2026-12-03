@@ -157,6 +157,7 @@ def _build_runtime() -> Runtime:
         store=store,
         registration_token=forge.registration_token,
         main_jit_config=github.create_main_jit_config,
+        isolated_jit_config=github.create_isolated_jit_config,
     )
     scaler = PoolScaler(forge, docker, max_total_runners=max_total_runners, store=store)
     scaler.federation = _build_federation()

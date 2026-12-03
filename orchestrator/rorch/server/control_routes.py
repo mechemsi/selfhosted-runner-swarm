@@ -9,7 +9,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify
 
-from rorch.config import MAIN_TRUSTED_FIXED_FIELDS, PoolConfig, validation_errors
+from rorch.config import PoolConfig, fixed_fields, validation_errors
 from rorch.resolver import (
     GLOBAL_KEYS,
     TUNABLE_FIELDS,
@@ -116,8 +116,9 @@ def patch_pool(name: str) -> Any:
     if rejected:
         return jsonify(error=f"not editable: {', '.join(rejected)}"), 400
     base = next((p for p in deps.resolver.base_pools if p.name == name), None)
-    if base is not None and base.is_main_trusted and MAIN_TRUSTED_FIXED_FIELDS.intersection(body):
-        return jsonify(error="main-trusted runner labels, network and min_idle are fixed"), 400
+    if base is not None and fixed_fields(base).intersection(body):
+        fixed = ", ".join(sorted(fixed_fields(base)))
+        return jsonify(error=f"fixed for this pool in config.yml: {fixed}"), 400
     existing = deps.store.pool_overrides().get(name)
     if base is None and (existing is None or existing["origin"] != "ui"):
         return jsonify(error=f"unknown pool '{name}'"), 404
@@ -157,7 +158,7 @@ def reset_pool(name: str) -> Any:
 def create_pool() -> Any:
     deps = _deps()
     if deps.resolver.main_only:
-        return jsonify(error="main-trusted pools must be defined in config.yml"), 409
+        return jsonify(error="main-trusted and isolated hosts take pools from config.yml only"), 409
     body = _json_body()
     name = str(body.pop("name", "")).strip()
     if not name:
@@ -246,9 +247,8 @@ def _candidate_pool(deps: Deps, name: str, data: dict[str, Any], origin: str) ->
     if base is None:
         return None
     clean = {k: v for k, v in coerce_pool_fields(data).items() if k in TUNABLE_FIELDS}
-    if base.is_main_trusted:
-        for key in MAIN_TRUSTED_FIXED_FIELDS:
-            clean.pop(key, None)
+    for key in fixed_fields(base):
+        clean.pop(key, None)
     try:
         return replace(base, **clean)
     except (TypeError, ValueError):

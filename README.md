@@ -586,6 +586,39 @@ any directory a job can write. It is `config.yml` only, not a dashboard tunable.
 Jobs on the ordinary pool must then ask for a label the gated runner lacks (e.g. `docker`):
 `[self-hosted, linux]` alone also matches the gated runner, whose hook would fail the job.
 
+### Isolated pools: deploy runners on a host of their own
+
+A gated pool still shares the host with every other pool: its runners get the host Docker
+socket, the pool's package caches and the toolcache, and `GITHUB_PAT`. Any job with that socket
+can `docker inspect` or `docker exec` into the deploy runner and read its secrets. An isolated
+pool (`isolated: true`) closes that:
+
+- no host Docker socket, no Docker at all in the runner (`RORCH_NO_DOCKER=1`), not privileged;
+- no `/opt/runner-cache` or `/opt/hostedtoolcache` mounts;
+- no PAT in the runner: rorch registers each runner just in time (`generate-jitconfig`, default
+  runner group, every label sent) and passes only that one-job config;
+- `network_mode: bridge`, a `job_started_hook` and a `repo` are required; labels, network and
+  image are fixed in `config.yml` (the dashboard cannot override them or add pools).
+
+Run isolated pools on their own Docker host with their own orchestrator: rorch refuses a config
+that mixes them with ordinary pools. The orchestrator's PAT is the only credential on that host;
+make it a fine-grained token for the one repository (Administration: write for runner
+registration, Actions: read for the queue).
+
+```yaml
+- name: deploy-myapp
+  owner: acme
+  repo: myapp
+  isolated: true
+  runner_labels: self-hosted,linux,myapp-deploy
+  network_mode: bridge
+  max_runners: 1
+  min_idle: 1                   # one registered runner waiting, so a deploy starts at once
+  job_started_hook: /opt/rorch-hooks/myapp-deploy.sh
+```
+
+A job that needs Docker (building images) does not belong on an isolated pool.
+
 ### Main-only runner pools
 
 Use a dedicated Docker host or VM for main-only pools. RORCH rejects mixing these
