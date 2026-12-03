@@ -30,6 +30,9 @@ DEFAULT_CI_CONTAINER_MAX_AGE = 360
 DEFAULT_RUNNER_IMAGE = "ghcr.io/mechemsi/rorch-runner:{version}"
 MAIN_TRUSTED_LABEL = "main-trusted"
 MAIN_TRUSTED_FIXED_FIELDS = frozenset({"min_idle", "runner_labels", "network_mode"})
+ISOLATED_FIXED_FIELDS = frozenset({"runner_labels", "network_mode", "runner_image"})
+# GitHub's default runner group: the only one a personal account's repository has.
+DEFAULT_RUNNER_GROUP_ID = 1
 
 
 @dataclass
@@ -93,6 +96,12 @@ class PoolConfig:
     # through the API, a URL plus any env var name would send that secret anywhere.
     provider: str = "github"
     base_url: str = ""
+    # An isolated pool's runners get no host Docker socket, no shared package cache or
+    # toolcache and no PAT: rorch registers each one just in time (JIT config) and the
+    # runner has no Docker at all. For deploy jobs that hold secrets. Its host must run
+    # isolated pools only (validation_errors), since any job with the host socket
+    # could read another container's environment. config.yml only.
+    isolated: bool = False
     main_workflow: str = ""
     main_runner_group_id: int = 0
     main_actions_policy_id: int = 0
@@ -364,6 +373,7 @@ def _load_from_yaml(path: str) -> list[PoolConfig]:
                 ),
                 exclude_repos=_as_csv(p.get("exclude_repos", defaults.get("exclude_repos", ""))),
                 job_started_hook=str(p.get("job_started_hook", "")).strip(),
+                isolated=p.get("isolated", False),
                 provider=provider,
                 base_url=str(p.get("base_url", "")).strip().rstrip("/"),
                 main_workflow=p.get("main_workflow", ""),
@@ -408,6 +418,11 @@ def validation_errors(pools: list[PoolConfig]) -> list[str]:
     errors: list[str] = []
     if any(p.is_main_trusted for p in pools) and not all(p.is_main_trusted for p in pools):
         errors.append("Main-trusted pools require a dedicated host with only main-trusted pools")
+    if any(p.isolated is True for p in pools) and not all(p.isolated is True for p in pools):
+        errors.append(
+            "Isolated pools require a dedicated host with only isolated pools: a job on a "
+            "pool with the host Docker socket could read an isolated runner's environment"
+        )
     for p in pools:
         if not p.pat or p.pat.startswith("${"):
             errors.append(f"Pool '{p.name}': pat is missing or unresolved (got: '{p.pat}')")
@@ -453,6 +468,36 @@ def validation_errors(pools: list[PoolConfig]) -> list[str]:
         if p.job_started_hook and not p.job_started_hook.startswith("/"):
             errors.append(f"Pool '{p.name}': job_started_hook must be an absolute host path")
         errors.extend(_main_trusted_errors(p))
+        errors.extend(_isolated_errors(p))
+    return errors
+
+
+def fixed_fields(pool: PoolConfig) -> frozenset[str]:
+    """Pool fields no dashboard override may change."""
+    if pool.is_main_trusted:
+        return MAIN_TRUSTED_FIXED_FIELDS
+    if pool.isolated:
+        return ISOLATED_FIXED_FIELDS
+    return frozenset()
+
+
+def _isolated_errors(pool: PoolConfig) -> list[str]:
+    if pool.isolated is False:
+        return []
+    prefix = f"Pool '{pool.name}':"
+    if pool.isolated is not True:
+        return [f"{prefix} isolated must be true or false"]
+    errors = []
+    if pool.is_main_trusted:
+        errors.append(f"{prefix} a pool is either isolated or main-trusted, not both")
+    if pool.provider != "github" or not pool.repo:
+        errors.append(f"{prefix} isolated pools serve one GitHub repository (set repo)")
+    if not pool.job_started_hook:
+        errors.append(
+            f"{prefix} isolated pools need a job_started_hook that refuses every other job"
+        )
+    if pool.network_mode != "bridge":
+        errors.append(f"{prefix} isolated pools require network_mode: bridge")
     return errors
 
 

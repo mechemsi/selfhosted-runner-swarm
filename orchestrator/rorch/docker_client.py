@@ -173,9 +173,11 @@ class DockerClient:
         store: Store | None = None,
         registration_token: Callable[[PoolConfig], str | None] | None = None,
         main_jit_config: Callable[[PoolConfig, str], str | None] | None = None,
+        isolated_jit_config: Callable[[PoolConfig, str], str | None] | None = None,
     ) -> None:
         self._registration_token = registration_token
         self._main_jit_config = main_jit_config
+        self._isolated_jit_config = isolated_jit_config
         self._build_lock = threading.Lock()
         self._build_retry_at: dict[str, float] = {}
         self._aged_uninspected: set[str] = set()
@@ -790,7 +792,7 @@ class DockerClient:
             "--restart",
             "no",
             "--network",
-            "bridge" if pool.is_main_trusted else pool.network_mode,
+            "bridge" if pool.is_main_trusted or pool.isolated else pool.network_mode,
             "--memory",
             pool.memory_limit,
             "--memory-swap",
@@ -815,6 +817,13 @@ class DockerClient:
                     f"RORCH_MAIN_JIT_CONFIG={config}",
                 ]
             )
+        elif pool.isolated:
+            # No host socket, no shared caches, no PAT: a one-job registration only.
+            config = self._isolated_jit_config(pool, name) if self._isolated_jit_config else None
+            if not config:
+                self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no isolated JIT config")
+                return False
+            args.extend(["-e", f"RORCH_JIT_CONFIG={config}", "-e", "RORCH_NO_DOCKER=1"])
         else:
             args.extend(self._shared_mounts(pool))
 
@@ -847,7 +856,7 @@ class DockerClient:
                     f"GITEA_RUNNER_REGISTRATION_TOKEN={token}",
                 ]
             )
-        elif not pool.is_main_trusted:
+        elif not pool.is_main_trusted and not pool.isolated:
             args.extend(["-e", f"GITHUB_PAT={pool.pat}"])
 
         args.extend(

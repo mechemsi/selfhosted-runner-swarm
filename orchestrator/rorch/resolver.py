@@ -16,9 +16,9 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from rorch.config import (
-    MAIN_TRUSTED_FIXED_FIELDS,
     MAIN_TRUSTED_LABEL,
     PoolConfig,
+    fixed_fields,
     validation_errors,
 )
 from rorch.store import PoolState, Store
@@ -132,7 +132,7 @@ class ConfigResolver:
 
     @property
     def main_only(self) -> bool:
-        return any(pool.is_main_trusted for pool in self._base_pools)
+        return any(pool.is_main_trusted or pool.isolated for pool in self._base_pools)
 
     def resolve(self) -> EffectiveConfig:
         if self._store is None:
@@ -179,9 +179,8 @@ class ConfigResolver:
     @staticmethod
     def _apply(base: PoolConfig, data: dict[str, Any]) -> PoolConfig:
         clean = {k: v for k, v in coerce_pool_fields(data).items() if k in TUNABLE_FIELDS}
-        if base.is_main_trusted:
-            for key in MAIN_TRUSTED_FIXED_FIELDS:
-                clean.pop(key, None)
+        for key in fixed_fields(base):
+            clean.pop(key, None)
         if not clean:
             return base
         try:

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Self
 
-from rorch.config import MAIN_TRUSTED_LABEL, PoolConfig
+from rorch.config import DEFAULT_RUNNER_GROUP_ID, MAIN_TRUSTED_LABEL, PoolConfig
 from rorch.errors import GitHubRateLimitError
 from rorch.protocols import JobInfo, RunnerInfo
 
@@ -661,6 +661,25 @@ class GitHubClient:
                 "name": name,
                 "runner_group_id": pool.main_runner_group_id,
                 "labels": [MAIN_TRUSTED_LABEL],
+                "work_folder": "_work",
+            },
+        )
+        config = data.get("encoded_jit_config") if isinstance(data, dict) else None
+        return config if isinstance(config, str) and config else None
+
+    def create_isolated_jit_config(self, pool: PoolConfig, name: str) -> str | None:
+        """Register one single-job runner for an isolated pool; the runner never sees the PAT.
+
+        GitHub adds no default labels to a JIT runner, so all of them are sent.
+        """
+        data = self._request(
+            pool.pat,
+            f"{pool.api_runners_path}/generate-jitconfig",
+            "POST",
+            body={
+                "name": name,
+                "runner_group_id": DEFAULT_RUNNER_GROUP_ID,
+                "labels": sorted(pool.label_set),
                 "work_folder": "_work",
             },
         )

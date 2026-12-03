@@ -33,6 +33,8 @@ fi
 # ── Validation ────────────────────────────────────────────────────────────────
 if [[ -n "${RORCH_MAIN_JIT_CONFIG:-}" ]]; then
     required_vars=("RORCH_MAIN_JIT_CONFIG" "RUNNER_NAME")
+elif [[ -n "${RORCH_JIT_CONFIG:-}" ]]; then
+    required_vars=("RORCH_JIT_CONFIG" "RUNNER_NAME")
 elif [[ "${RORCH_PROVIDER:-github}" == "gitea" ]]; then
     required_vars=("GITEA_RUNNER_REGISTRATION_TOKEN" "GITEA_URL" "GITHUB_OWNER" "GITHUB_REPO" "RUNNER_NAME")
 else
@@ -97,17 +99,27 @@ echo "    Repo:   ${GITEA_URL:-https://github.com}/${GITHUB_OWNER}/${GITHUB_REPO
 echo "    Labels: ${RUNNER_LABELS}"
 
 # ── Verify Docker socket is accessible ───────────────────────────────────────
-echo "==> Checking Docker socket..."
-if ! docker info > /dev/null 2>&1; then
-    echo "ERROR: Cannot connect to Docker socket at /var/run/docker.sock"
-    echo "       Make sure the container is started with -v /var/run/docker.sock:/var/run/docker.sock"
-    exit 1
+if [[ "${RORCH_NO_DOCKER:-}" == "1" ]]; then
+    echo "==> No Docker for this runner (isolated pool)"
+else
+    echo "==> Checking Docker socket..."
+    if ! docker info > /dev/null 2>&1; then
+        echo "ERROR: Cannot connect to Docker socket at /var/run/docker.sock"
+        echo "       Make sure the container is started with -v /var/run/docker.sock:/var/run/docker.sock"
+        exit 1
+    fi
+    echo "    Docker OK: $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
 fi
-echo "    Docker OK: $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
 
 if [[ -n "${RORCH_MAIN_JIT_CONFIG:-}" ]]; then
     jit_config="$RORCH_MAIN_JIT_CONFIG"
     unset RORCH_MAIN_JIT_CONFIG
+    exec ./run.sh --jitconfig "$jit_config"
+fi
+# Isolated pool: a one-job registration made by the orchestrator, no PAT in here.
+if [[ -n "${RORCH_JIT_CONFIG:-}" ]]; then
+    jit_config="$RORCH_JIT_CONFIG"
+    unset RORCH_JIT_CONFIG
     exec ./run.sh --jitconfig "$jit_config"
 fi
 
