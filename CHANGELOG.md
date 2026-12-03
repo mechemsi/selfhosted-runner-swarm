@@ -1,3 +1,9 @@
+## [1.7.0](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.4...v1.7.0) (2026-12-03)
+
+### Features
+
+* **pools:** isolated pools for deploy runners ([#63](https://github.com/mechemsi/selfhosted-runner-swarm/issues/63)) ([d8c7c23](https://github.com/mechemsi/selfhosted-runner-swarm/commit/d8c7c2311eb3a1456825bc58164972ee5482512e))
+
 ## [1.6.4](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.3...v1.6.4) (2026-12-03)
 
 ### Bug Fixes
