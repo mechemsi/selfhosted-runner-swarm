@@ -492,11 +492,11 @@ never built locally.
 
 ### Shared Node toolcache updates
 
-The runner refreshes the staged Node version under `/opt/hostedtoolcache` if its
-bundled npm revision differs from the image. Before deploying a release that
-changes this revision, drain all pools sharing that cache and wait for their
-runner containers to stop. Resume the pools with the new image so the first
-runner can refresh the entry before accepting a job.
+The runner warms a subdirectory of `/opt/hostedtoolcache` keyed by the staged
+Node version and bundled npm revision. Setup actions use that subdirectory, so
+pools pinned to different revisions can run at the same time. Older images can
+keep using the flat cache. Each new revision starts with a fresh cache, and its
+directory stays on disk for reuse or rollback.
 
 ### PHP in the runner image
 

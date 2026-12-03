@@ -56,35 +56,39 @@ for d in ~/.cache ~/.npm ~/.composer ~/.nuget; do
 done
 
 # ── Warm toolcache from staged binaries ──────────────────────────────────────
-# Serialize runner startups sharing the cache and publish completion after the copy.
-STAGING="/opt/toolcache-staging"
-TOOLCACHE="/opt/hostedtoolcache"
+# Include the manifest path in the key so both the Node version and npm revision
+# select the cache. A hidden directory keeps it out of legacy toolcache globs.
+readonly STAGING="/opt/toolcache-staging"
+node_revision=$(cd "$STAGING" && sha256sum node/*/x64/.rorch-revision)
+cache_key=$(sha256sum <<< "$node_revision")
+readonly TOOLCACHE="/opt/hostedtoolcache/.rorch-${cache_key%% *}"
+export RUNNER_TOOL_CACHE="$TOOLCACHE" AGENT_TOOLSDIRECTORY="$TOOLCACHE"
+
+# Serialize startups for this revision and publish completion after the copy.
 sudo mkdir -p "$TOOLCACHE"
-if [ -d "$STAGING" ]; then
-    (
-        flock -x 9
-        for tool_dir in "$STAGING"/*/; do
-            tool=$(basename "$tool_dir")
-            for version_dir in "$tool_dir"/*/; do
-                version=$(basename "$version_dir")
-                dest="$TOOLCACHE/$tool/$version"
-                marker="$dest/x64.complete"
-                revision="${version_dir}x64/.rorch-revision"
-                if [[ -f "$marker" ]] &&
-                    { [[ ! -f "$revision" ]] || cmp -s "$revision" "$dest/x64/.rorch-revision"; }; then
-                    continue
-                fi
-                echo "==> Warming toolcache: $tool $version"
-                sudo mkdir -p "$dest"
-                sudo rm -f "$marker"
-                sudo rm -rf "$dest/x64"
-                sudo cp -a "${version_dir}x64" "$dest/"
-                sudo chown -R runner:runner "$dest"
-                touch "$marker"
-            done
+(
+    flock -x 9
+    for tool_dir in "$STAGING"/*/; do
+        tool=$(basename "$tool_dir")
+        for version_dir in "$tool_dir"/*/; do
+            version=$(basename "$version_dir")
+            dest="$TOOLCACHE/$tool/$version"
+            marker="$dest/x64.complete"
+            revision="${version_dir}x64/.rorch-revision"
+            if [[ -f "$marker" ]] &&
+                { [[ ! -f "$revision" ]] || cmp -s "$revision" "$dest/x64/.rorch-revision"; }; then
+                continue
+            fi
+            echo "==> Warming toolcache: $tool $version"
+            sudo mkdir -p "$dest"
+            sudo rm -f "$marker"
+            sudo rm -rf "$dest/x64"
+            sudo cp -a "${version_dir}x64" "$dest/"
+            sudo chown -R runner:runner "$dest"
+            touch "$marker"
         done
-    ) 9<"$TOOLCACHE"
-fi
+    done
+) 9<"$TOOLCACHE"
 
 # ── Let jobs install into the toolcache ──────────────────────────────────────
 # Docker creates the bind-mount dir as root, and the warm step above creates
