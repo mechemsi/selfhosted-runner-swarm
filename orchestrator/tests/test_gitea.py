@@ -4,6 +4,7 @@
 """Gitea pools: config, API routing, job detection and runner spawn."""
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -157,10 +158,58 @@ class TestJobDetection:
             (LISTENER + "\n1000 12 10 0 00:00 ? 00:00 bin/Runner.Worker spawn", True),
         ],
     )
-    def test_has_running_job(self, top: str, expected: bool) -> None:
+    def test_has_running_job(
+        self, monkeypatch: pytest.MonkeyPatch, top: str, expected: bool
+    ) -> None:
         client = DockerClient()
-        client._capture = MagicMock(return_value=(top, 0))  # type: ignore[method-assign]
+        capture = MagicMock(side_effect=[(top, 0), ("waiting", 0)])
+        monkeypatch.setattr(client, "_capture", capture)
         assert client.has_running_job("c") is expected
+
+    @pytest.mark.parametrize(
+        ("age", "has_registration", "removed"),
+        [
+            pytest.param("31 minutes", False, False, id="between-steps"),
+            pytest.param("31 minutes", True, True, id="idle"),
+            pytest.param("6 hours", False, True, id="busy-ceiling"),
+        ],
+    )
+    def test_aged_daemon_only_runner(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        age: str,
+        has_registration: bool,
+        removed: bool,
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        if has_registration:
+            (tmp_path / ".runner").touch()
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            if args[0] == "ps":
+                return f"{name}\t{age}", 0
+            if args == ["top", name]:
+                return IDLE, 0
+            if args[0] == "exec":
+                result = subprocess.run(
+                    args[4:], cwd=tmp_path, capture_output=True, text=True, timeout=timeout
+                )
+                return result.stdout.strip(), result.returncode
+            return "", 0
+
+        capture = MagicMock(side_effect=fake_capture)
+        client = DockerClient()
+        monkeypatch.setattr(client, "_capture", capture)
+
+        client.cleanup_aged("gh-runner", 30)
+
+        commands = [call.args[0] for call in capture.call_args_list]
+        probe = ["exec", "--workdir", "/home/runner/actions-runner", name, "sh", "-c"]
+        assert commands[2][:6] == probe
+        assert [args for args in commands if args[0] == "rm"] == (
+            [["rm", "-f", "-v", name]] if removed else []
+        )
 
 
 class TestAccountTokenStaysOut:

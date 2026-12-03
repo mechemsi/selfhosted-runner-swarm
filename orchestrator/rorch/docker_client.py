@@ -10,8 +10,10 @@ import subprocess
 import threading
 import time
 import uuid
+from bisect import bisect_right
+from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path
@@ -21,6 +23,8 @@ from rorch.config import PoolConfig
 from rorch.errors import DockerInventoryError
 from rorch.protocols import ContainerInfo
 from rorch.store import (
+    EVENT_AGED_BUSY_KILL,
+    EVENT_AGED_BUSY_SPARED,
     EVENT_AGED_KILL,
     EVENT_EXIT,
     EVENT_MANUAL_STOP,
@@ -34,6 +38,12 @@ from rorch.version import expand_image
 log = logging.getLogger(__name__)
 
 MAX_DOCKER_CLEANUP_WORKERS = 4
+DOCKER_CLEANUP_COMMAND_TIMEOUT = 5
+AGED_CLEANUP_BATCH_SIZE = MAX_DOCKER_CLEANUP_WORKERS
+AGED_CLEANUP_TIMEOUT = 15
+MAX_PENDING_AGED_EVENTS = 128
+BUSY_RUNNER_MAX_MINUTES = 360
+RUNNER_DIR = "/home/runner/actions-runner"
 
 # The orchestrator's own container shares the gh-runner- prefix, so the global
 # sweeps below would otherwise match (and the aged reaper would kill) it.
@@ -61,7 +71,7 @@ RUNTIME_GID = "runtime"
 # The runner agent's work dir: checkouts, node_modules and build output. Mounted
 # as tmpfs (pool.work_tmpfs_size) so CI churn stays off the host disk. Owned by
 # the image's `runner` user, assigned uid/gid 1000 in the runner Dockerfile.
-RUNNER_WORK_DIR = "/home/runner/actions-runner/_work"
+RUNNER_WORK_DIR = f"{RUNNER_DIR}/_work"
 RUNNER_UID = 1000
 RUNNER_GID = 1000
 
@@ -168,6 +178,14 @@ class DockerClient:
         self._main_jit_config = main_jit_config
         self._build_lock = threading.Lock()
         self._build_retry_at: dict[str, float] = {}
+        self._aged_uninspected: set[str] = set()
+        self._aged_busy_spared: set[str] = set()
+        self._aged_sweep_lock = threading.Lock()
+        self._aged_pending: set[Future[None]] = set()
+        self._aged_cursor = ""
+        self._aged_event_lock = threading.Lock()
+        self._aged_events: deque[tuple[str, str, str]] = deque()
+        self._aged_event_writer: threading.Thread | None = None
         self._store = store
 
     def _record(self, event: str, container: str = "", pool: str = "", reason: str = "") -> None:
@@ -189,10 +207,14 @@ class DockerClient:
         return "-".join(parts[2:-1]) if len(parts) > 3 else ""
 
     @staticmethod
-    def _capture(args: list[str]) -> tuple[str, int]:
+    def _capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
         """Run docker command and capture output."""
         cmd = ["docker", *args]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log.warning("docker %s exceeded its %ss deadline", args[0], timeout)
+            return "", -1
         return r.stdout.strip(), r.returncode
 
     @staticmethod
@@ -322,19 +344,39 @@ class DockerClient:
         GitHub: a Runner.Worker process is alive (the listener forks one per
         accepted job). This is ground truth that GitHub's online/busy flags are
         not: under heavy load GitHub reports working runners offline.
-        Gitea: gitea-runner is PID 1 and a job shows as any other process beside it.
-        ponytail: a gap between two steps reads as idle; only stuck reaping uses this.
-        None when Docker cannot say. `docker top` reads the host process table;
-        nothing is executed inside.
+        Gitea: an ephemeral daemon removes its registration file when it receives
+        a job, before running any steps. The marker stays absent until exit.
+        Return None when Docker cannot inspect the runner.
         """
-        out, code = self._capture(["top", name])
+        out, code = self._capture(["top", name], timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT)
         if code != 0:
             return None
         if "Runner.Worker" in out:
             return True
         processes = out.splitlines()[1:]
         daemon = [line for line in processes if "gitea-runner daemon" in line]
-        return bool(daemon) and len(processes) > len(daemon)
+        if not daemon:
+            return False
+        if len(processes) > len(daemon):
+            return True
+        return self._gitea_job_assigned(name)
+
+    def _gitea_job_assigned(self, name: str) -> bool | None:
+        state, code = self._capture(
+            [
+                "exec",
+                "--workdir",
+                RUNNER_DIR,
+                name,
+                "sh",
+                "-c",
+                "if [ -f .runner ]; then echo waiting; else echo assigned; fi",
+            ],
+            timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT,
+        )
+        if code != 0:
+            return None
+        return {"assigned": True, "waiting": False}.get(state)
 
     def cleanup_stuck(self, prefix: str, online_names: set[str], timeout_minutes: int = 8) -> None:
         """Kill containers that never came online within the timeout.
@@ -405,34 +447,61 @@ class DockerClient:
     def cleanup_aged(
         self, prefix: str, max_minutes: int, exclude: frozenset[str] = frozenset()
     ) -> None:
-        """Kill runner containers older than max_minutes, regardless of state.
-
-        Backstop for leaks the ephemeral-exit and stuck reapers miss: idle runners
-        over-provisioned during a burst that never got a job (so they never hit the
-        --once exit), and jobs that hung after coming online.
-        # ponytail: hard wall-clock ceiling, not idle-time. Set it above your
-        # longest job or it aborts real work; per-pool ceiling if one pool needs
-        # longer. Coarser fix than true desired-vs-running scale-down, but catches
-        # every leak class with one number.
-        """
-        if max_minutes <= 0:
+        """Reap idle runners at max_minutes and busy runners at a separate hard ceiling."""
+        if not self._aged_sweep_lock.acquire(blocking=False):
             return
-        out, _ = self._capture(
+        try:
+            self._cleanup_aged(prefix, max_minutes, exclude)
+        finally:
+            self._aged_sweep_lock.release()
+
+    def _cleanup_aged(self, prefix: str, max_minutes: int, exclude: frozenset[str]) -> None:
+        # A timed-out sweep can still have workers updating the retry sets.
+        if any(not future.done() for future in self._aged_pending):
+            return
+        self._aged_pending.clear()
+        if max_minutes <= 0:
+            self._aged_uninspected.clear()
+            self._aged_busy_spared.clear()
+            return
+
+        deadline = time.monotonic() + AGED_CLEANUP_TIMEOUT
+        candidates = self._aged_candidates(prefix, max_minutes, exclude)
+        if candidates is None:
+            return
+        self._aged_uninspected.intersection_update(candidates)
+        self._aged_busy_spared.intersection_update(candidates)
+        # Rotate past the last batch even when its busy runners stay eligible.
+        names = sorted(candidates)
+        start = bisect_right(names, self._aged_cursor)
+        batch = (names[start:] + names[:start])[:AGED_CLEANUP_BATCH_SIZE]
+
+        def reap(name: str) -> None:
+            self._reap_aged(name, candidates[name], max_minutes)
+
+        remaining = deadline - time.monotonic()
+        if batch and remaining > 0:
+            self._aged_pending = self._run_parallel(reap, batch, timeout=remaining)
+            self._aged_cursor = batch[-1]
+
+    def _aged_candidates(
+        self, prefix: str, max_minutes: int, exclude: frozenset[str]
+    ) -> dict[str, float] | None:
+        out, code = self._capture(
             [
                 "ps",
                 "--filter",
                 f"name=^{prefix}-",
                 "--format",
                 "{{.Names}}\t{{.RunningFor}}",
-            ]
+            ],
+            timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT,
         )
-        if not out:
-            return
+        if code != 0:
+            return None
 
-        to_kill: list[str] = []
-        for line in out.split("\n"):
-            if not line:
-                continue
+        candidates: dict[str, float] = {}
+        for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) != 2:
                 continue
@@ -440,29 +509,80 @@ class DockerClient:
             if name in exclude:
                 continue
             minutes = _parse_running_minutes(running_for)
-            if minutes is None or minutes < max_minutes:
-                continue
-            log.warning(
-                "  ⏰ Aged: %s (alive %s, exceeds %dm ceiling)", name, running_for, max_minutes
-            )
-            to_kill.append(name)
+            if minutes is not None and minutes >= min(max_minutes, BUSY_RUNNER_MAX_MINUTES):
+                candidates[name] = minutes
+        return candidates
 
-        if not to_kill:
+    def _aged_removal(self, name: str, minutes: float, idle_limit: int) -> tuple[str, str] | None:
+        running_job = self.has_running_job(name)
+        if running_job is not None:
+            self._aged_uninspected.discard(name)
+
+        if running_job is True:
+            if minutes >= BUSY_RUNNER_MAX_MINUTES:
+                return EVENT_AGED_BUSY_KILL, f"exceeded {BUSY_RUNNER_MAX_MINUTES}m busy ceiling"
+            if name not in self._aged_busy_spared:
+                reason = f"running a job past the {idle_limit}m idle ceiling"
+                log.info("Aged: sparing %s, %s", name, reason)
+                self._record_aged(EVENT_AGED_BUSY_SPARED, name, reason)
+                self._aged_busy_spared.add(name)
+            return None
+
+        if running_job is False:
+            if minutes >= idle_limit:
+                return EVENT_AGED_KILL, f"exceeded {idle_limit}m lifetime ceiling"
+            return None
+
+        was_busy = name in self._aged_busy_spared
+        limit = BUSY_RUNNER_MAX_MINUTES if was_busy else idle_limit
+        if minutes < limit:
+            self._aged_uninspected.discard(name)
+            return None
+        if name in self._aged_uninspected:
+            if was_busy:
+                return (
+                    EVENT_AGED_BUSY_KILL,
+                    f"exceeded {limit}m busy ceiling with two failed process inspections",
+                )
+            return EVENT_AGED_KILL, f"exceeded {limit}m ceiling with two failed process inspections"
+        self._aged_uninspected.add(name)
+        log.info("Aged: sparing %s for one tick after a failed process inspection", name)
+        return None
+
+    def _reap_aged(self, name: str, minutes: float, idle_limit: int) -> None:
+        removal = self._aged_removal(name, minutes, idle_limit)
+        if removal is None:
             return
+        event, reason = removal
+        _, code = self._capture(["rm", "-f", "-v", name], timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT)
+        if code != 0:
+            log.warning("Could not remove aged runner %s: %s", name, reason)
+            return
+        log.warning("Killed aged runner %s: %s", name, reason)
+        self._record_aged(event, name, reason)
 
-        log.info("  Killing %d aged container(s) in parallel", len(to_kill))
+    def _record_aged(self, event: str, name: str, reason: str) -> None:
+        if self._store is None:
+            return
+        with self._aged_event_lock:
+            if len(self._aged_events) >= MAX_PENDING_AGED_EVENTS:
+                log.warning("Aged runner event queue is full, dropping %s for %s", event, name)
+                return
+            self._aged_events.append((event, name, reason))
+            if self._aged_event_writer is None:
+                self._aged_event_writer = threading.Thread(
+                    target=self._write_aged_events, name="aged-runner-events", daemon=True
+                )
+                self._aged_event_writer.start()
 
-        def kill(name: str) -> None:
-            self._capture(["rm", "-f", "-v", name])
-            log.info("  💀  Killed aged %s", name)
-            self._record(
-                EVENT_AGED_KILL,
-                container=name,
-                pool=self._pool_of(name),
-                reason=f"exceeded {max_minutes}m lifetime ceiling",
-            )
-
-        self._run_parallel(kill, to_kill, timeout=15)
+    def _write_aged_events(self) -> None:
+        while True:
+            with self._aged_event_lock:
+                if not self._aged_events:
+                    self._aged_event_writer = None
+                    return
+                event, name, reason = self._aged_events.popleft()
+            self._record(event, container=name, pool=self._pool_of(name), reason=reason)
 
     def cleanup_ci_containers(
         self,
@@ -863,22 +983,26 @@ class DockerClient:
         self._run_parallel(rm_vol, to_remove, timeout=15)
 
     @staticmethod
-    def _run_parallel[T](fn: Callable[[T], None], items: list[T], timeout: int = 15) -> None:
-        """Run cleanup operations through a bounded worker pool."""
+    def _run_parallel[T](
+        fn: Callable[[T], None], items: list[T], timeout: float = 15
+    ) -> set[Future[None]]:
+        """Run cleanup operations and return any futures still pending at the deadline."""
         if not items:
-            return
+            return set()
+
+        def run(item: T) -> None:
+            try:
+                fn(item)
+            except Exception:
+                log.error("Docker cleanup operation failed", exc_info=True)
 
         executor = ThreadPoolExecutor(
             max_workers=min(MAX_DOCKER_CLEANUP_WORKERS, len(items)),
             thread_name_prefix="docker-cleanup",
         )
-        futures = [executor.submit(fn, item) for item in items]
-        completed, pending = wait(futures, timeout=timeout)
-        for future in completed:
-            try:
-                future.result()
-            except Exception:
-                log.error("Docker cleanup operation failed", exc_info=True)
+        futures = [executor.submit(run, item) for item in items]
+        _, pending = wait(futures, timeout=timeout)
         if pending:
-            log.warning("%d Docker cleanup operation(s) exceeded %ds", len(pending), timeout)
+            log.warning("%d Docker cleanup operation(s) exceeded %.1fs", len(pending), timeout)
         executor.shutdown(wait=False, cancel_futures=True)
+        return pending

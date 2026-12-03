@@ -257,12 +257,7 @@ def load_federation(path: str = "config.yml") -> tuple[FederationConfig, list[st
 
 
 def load_max_runner_lifetime(path: str = "config.yml") -> int:
-    """Load the hard wall-clock ceiling (minutes) for a runner container (0 = disabled).
-
-    Backstop that reaps leaked runners the ephemeral-exit and stuck reapers miss:
-    over-provisioned idle runners that never got a job, and jobs that hung after
-    coming online. Set above your longest expected job or it will abort real work.
-    """
+    """Load the idle runner age limit in minutes. Zero disables age-based cleanup."""
     if os.path.exists(path):
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
