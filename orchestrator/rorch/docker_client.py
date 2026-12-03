@@ -515,7 +515,7 @@ class DockerClient:
 
     def _aged_removal(self, name: str, minutes: float, idle_limit: int) -> tuple[str, str] | None:
         running_job = self.has_running_job(name)
-        if running_job is not None or minutes < idle_limit:
+        if running_job is not None:
             self._aged_uninspected.discard(name)
 
         if running_job is True:
@@ -528,15 +528,23 @@ class DockerClient:
                 self._aged_busy_spared.add(name)
             return None
 
-        if minutes < idle_limit:
-            return None
         if running_job is False:
-            return EVENT_AGED_KILL, f"exceeded {idle_limit}m lifetime ceiling"
+            if minutes >= idle_limit:
+                return EVENT_AGED_KILL, f"exceeded {idle_limit}m lifetime ceiling"
+            return None
+
+        was_busy = name in self._aged_busy_spared
+        limit = BUSY_RUNNER_MAX_MINUTES if was_busy else idle_limit
+        if minutes < limit:
+            self._aged_uninspected.discard(name)
+            return None
         if name in self._aged_uninspected:
-            return (
-                EVENT_AGED_KILL,
-                f"exceeded {idle_limit}m ceiling with two failed process inspections",
-            )
+            if was_busy:
+                return (
+                    EVENT_AGED_BUSY_KILL,
+                    f"exceeded {limit}m busy ceiling with two failed process inspections",
+                )
+            return EVENT_AGED_KILL, f"exceeded {limit}m ceiling with two failed process inspections"
         self._aged_uninspected.add(name)
         log.info("Aged: sparing %s for one tick after a failed process inspection", name)
         return None

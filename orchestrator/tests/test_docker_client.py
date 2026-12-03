@@ -362,6 +362,63 @@ class TestCleanupAged:
         assert removed == [name]
         assert timeouts == [5, 5]
 
+    @pytest.mark.parametrize(
+        ("final_age", "final_process", "event"),
+        [
+            pytest.param("31 minutes", "Runner.Listener", "aged_kill", id="idle-recovery"),
+            pytest.param("6 hours", None, "aged_busy_kill", id="busy-ceiling"),
+        ],
+    )
+    def test_timeouts_preserve_runner_previously_seen_busy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        final_age: str,
+        final_process: str | None,
+        event: str,
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        removed: list[str] = []
+        timeouts: list[float | None] = []
+        age = "31 minutes"
+        processes = iter(("Runner.Worker", None, None, final_process, final_process))
+
+        def fake_run(
+            cmd: list[str], *, capture_output: bool, text: bool, timeout: float | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[1] == "ps":
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}\t{age}")
+            if cmd[1] == "top":
+                process = next(processes)
+                if process is None:
+                    timeouts.append(timeout)
+                    raise subprocess.TimeoutExpired(cmd, timeout or 0)
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"UID PID CMD\n1000 2 {process}")
+            assert cmd[1:] == ["rm", "-f", "-v", name]
+            removed.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        store = Store(":memory:")
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        client = DockerClient(store=store)
+        client.cleanup_aged("gh-runner", 30)
+        client.cleanup_aged("gh-runner", 30)
+        client.cleanup_aged("gh-runner", 30)
+        assert timeouts == [5, 5]
+        assert removed == []
+
+        age = final_age
+        client.cleanup_aged("gh-runner", 30)
+        if final_process is None:
+            assert removed == []
+            client.cleanup_aged("gh-runner", 30)
+        self._wait_for_events(client)
+        assert removed == [name]
+        assert [row["event"] for row in reversed(store.recent_events())] == [
+            "aged_busy_spared",
+            event,
+        ]
+        store.close()
+
     def test_batch_rotates_past_busy_runners(self, monkeypatch: pytest.MonkeyPatch) -> None:
         names = [f"gh-runner-tt-{index}" for index in range(6)]
         worker_commands: list[list[str]] = []

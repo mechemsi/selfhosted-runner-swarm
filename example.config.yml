@@ -15,8 +15,9 @@
 max_total_runners: 0
 
 # Backstop: reap idle runner containers after this many minutes of container age.
-# Busy runners have a separate 360-minute container age limit. If process
-# inspection fails at the idle limit, the reaper gives it one tick to recover.
+# Busy runners have a separate 360-minute container age limit, including runners
+# previously seen busy whose processes cannot be inspected. After the applicable
+# limit, a failed inspection gets one retry.
 # 0 = disable both age limits.
 max_runner_lifetime: 0
 
