@@ -593,7 +593,8 @@ socket, the pool's package caches and the toolcache, and `GITHUB_PAT`. Any job w
 can `docker inspect` or `docker exec` into the deploy runner and read its secrets. An isolated
 pool (`isolated: true`) closes that:
 
-- no host Docker socket, no Docker at all in the runner (`RORCH_NO_DOCKER=1`), not privileged;
+- no host Docker socket, not privileged; no Docker at all in the runner (`RORCH_NO_DOCKER=1`)
+  unless the pool sets `job_docker` (below);
 - no `/opt/runner-cache` or `/opt/hostedtoolcache` mounts;
 - no PAT in the runner: rorch registers each runner just in time (`generate-jitconfig`, default
   runner group, every label sent) and passes only that one-job config;
@@ -617,7 +618,41 @@ registration, Actions: read for the queue).
   job_started_hook: /opt/rorch-hooks/myapp-deploy.sh
 ```
 
-A job that needs Docker (building images) does not belong on an isolated pool.
+#### Isolated CI pools: a Docker daemon per job (`job_docker: sysbox`)
+
+CI jobs need Docker (service containers, image builds, testcontainers). With `job_docker: sysbox`
+an isolated runner starts under the [sysbox](https://github.com/nestybox/sysbox) runtime
+(`--runtime sysbox-runc`, never `--privileged`) and runs a Docker daemon of its own inside the
+runner container (`/isolated-docker-entrypoint.sh`). Root in there is an unprivileged user on the
+host. The job's images, containers, volumes and build cache live in that daemon and are removed
+with the runner, so nothing a job builds or pulls is seen by the next job.
+
+- The host needs sysbox-ce installed and registered as the `sysbox-runc` Docker runtime; without
+  it `docker run` fails and the pool spawns nothing (no fallback to the host socket).
+- `docker_mirror: http://host:port` (optional) makes the inner daemon pull Docker Hub images
+  through a pull-through registry (`registry:2` with `proxy.remoteurl`). A proxy registry refuses
+  pushes and checks every blob against its digest, so a job can read it but not seed it.
+- The inner daemon uses `10.211.0.0/24` and `10.212.0.0/16`; keep the host's Docker networks out
+  of those ranges.
+- Network limits (no LAN, no host ports, no other runners) belong to the host: `"icc": false`
+  in its `daemon.json`, and `DOCKER-USER`/`INPUT` rules for the runner bridge.
+
+```yaml
+- name: ci-myapp
+  owner: acme
+  repo: myapp
+  isolated: true
+  job_docker: sysbox
+  docker_mirror: http://10.210.0.1:5000
+  runner_labels: self-hosted,linux,x64,myapp-ci
+  network_mode: bridge
+  memory_limit: 8g              # the job's services run inside this limit too
+  max_runners: 3
+  min_idle: 1
+  job_started_hook: /opt/rorch-hooks/myapp-ci.sh
+```
+
+Without `job_docker` an isolated runner has no Docker at all.
 
 ### Main-only runner pools
 

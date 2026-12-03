@@ -186,6 +186,7 @@ RUN curl -fsSL -o /tmp/gitea-runner.xz \
 
 COPY entrypoint.sh /entrypoint.sh
 COPY --chmod=0755 main-trusted-entrypoint.sh /main-trusted-entrypoint.sh
+COPY --chmod=0755 isolated-docker-entrypoint.sh /isolated-docker-entrypoint.sh
 # 0755, not `chmod +x`. COPY preserves the host file's mode, and `+x` only adds
 # the execute bit — a host file at 0600 becomes 0711, which bash cannot run as
 # the non-root `runner` user because executing a script also requires *read*
@@ -194,7 +195,7 @@ COPY --chmod=0755 main-trusted-entrypoint.sh /main-trusted-entrypoint.sh
 # not depend on the checkout's permissions.
 RUN chmod 0755 /entrypoint.sh
 
-# Ordinary runners use the host socket. The trusted entrypoint alone starts dockerd.
+# Ordinary runners use the host socket. The trusted and isolated-docker entrypoints start dockerd.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends docker-ce docker-buildx-plugin docker-compose-plugin \
     && rm -rf /var/lib/apt/lists/*

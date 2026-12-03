@@ -19,7 +19,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import ClassVar
 
-from rorch.config import PoolConfig
+from rorch.config import JOB_DOCKER_RUNTIMES, PoolConfig
 from rorch.errors import DockerInventoryError
 from rorch.protocols import ContainerInfo
 from rorch.store import (
@@ -80,6 +80,10 @@ RUNNER_GID = 1000
 # falls back to _work/_tool and setup-* actions download per job. The agent
 # checks RUNNER_TOOL_CACHE first; some setup-* actions read AGENT_TOOLSDIRECTORY.
 JOB_STARTED_HOOK_PATH = "/opt/rorch/job-started-hook.sh"
+# A runner with its own Docker daemon runs the job's services (Elasticsearch alone
+# starts hundreds of threads), so 512 processes is too few.
+JOB_DOCKER_PIDS_LIMIT = "8192"
+JOB_DOCKER_ENTRYPOINT = "/isolated-docker-entrypoint.sh"
 TOOL_CACHE_DIR = "/opt/hostedtoolcache"
 TOOL_CACHE_ENV = ("RUNNER_TOOL_CACHE", "AGENT_TOOLSDIRECTORY")
 
@@ -90,6 +94,23 @@ RUNNER_JOB_NETWORK_PREFIX = "github_network_"
 # Never treated as CI leftovers, whatever a configured pattern says: the
 # runners and the orchestrator (gh-runner-*) and rorch's own stack (rorch-*).
 PROTECTED_CONTAINER_PREFIXES = ("gh-runner-", "rorch-")
+
+
+def _job_docker_args(pool: PoolConfig) -> list[str]:
+    """Launch arguments of an isolated runner: its own daemon under a user-namespaced
+    runtime when the pool has job_docker, else no Docker at all. Never --privileged."""
+    if not pool.job_docker:
+        return ["-e", "RORCH_NO_DOCKER=1"]
+    args = [
+        "--runtime",
+        JOB_DOCKER_RUNTIMES[pool.job_docker],
+        "--init",
+        "--entrypoint",
+        JOB_DOCKER_ENTRYPOINT,
+    ]
+    if pool.docker_mirror:
+        args.extend(["-e", f"RORCH_DOCKER_MIRROR={pool.docker_mirror}"])
+    return args
 
 
 def _host_docker_gid() -> int:
@@ -798,7 +819,7 @@ class DockerClient:
             "--memory-swap",
             pool.memory_limit,
             "--pids-limit",
-            "512",
+            JOB_DOCKER_PIDS_LIMIT if pool.isolated and pool.job_docker else "512",
         ]
         if pool.is_main_trusted:
             config = self._main_jit_config(pool, name) if self._main_jit_config else None
@@ -823,7 +844,8 @@ class DockerClient:
             if not config:
                 self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no isolated JIT config")
                 return False
-            args.extend(["-e", f"RORCH_JIT_CONFIG={config}", "-e", "RORCH_NO_DOCKER=1"])
+            args.extend(["-e", f"RORCH_JIT_CONFIG={config}"])
+            args.extend(_job_docker_args(pool))
         else:
             args.extend(self._shared_mounts(pool))
 

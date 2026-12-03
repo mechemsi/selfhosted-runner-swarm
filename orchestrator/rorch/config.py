@@ -30,7 +30,11 @@ DEFAULT_CI_CONTAINER_MAX_AGE = 360
 DEFAULT_RUNNER_IMAGE = "ghcr.io/mechemsi/rorch-runner:{version}"
 MAIN_TRUSTED_LABEL = "main-trusted"
 MAIN_TRUSTED_FIXED_FIELDS = frozenset({"min_idle", "runner_labels", "network_mode"})
-ISOLATED_FIXED_FIELDS = frozenset({"runner_labels", "network_mode", "runner_image"})
+ISOLATED_FIXED_FIELDS = frozenset(
+    {"runner_labels", "network_mode", "runner_image", "job_docker", "docker_mirror"}
+)
+# Job Docker runtimes an isolated pool may give each runner (job_docker).
+JOB_DOCKER_RUNTIMES = {"sysbox": "sysbox-runc"}
 # GitHub's default runner group: the only one a personal account's repository has.
 DEFAULT_RUNNER_GROUP_ID = 1
 
@@ -102,6 +106,14 @@ class PoolConfig:
     # isolated pools only (validation_errors), since any job with the host socket
     # could read another container's environment. config.yml only.
     isolated: bool = False
+    # An isolated pool's runner may get a Docker daemon of its own, started inside the
+    # runner container and removed with it: "sysbox" runs the container under the
+    # sysbox-runc runtime (user-namespaced, not privileged), which the host must have.
+    # Jobs then get services, image builds and testcontainers without the host socket.
+    # docker_mirror: a Docker Hub pull-through registry (http://host:port) the inner
+    # daemon pulls through; pull-only, so a job cannot seed it with its own images.
+    job_docker: str = ""
+    docker_mirror: str = ""
     main_workflow: str = ""
     main_runner_group_id: int = 0
     main_actions_policy_id: int = 0
@@ -374,6 +386,8 @@ def _load_from_yaml(path: str) -> list[PoolConfig]:
                 exclude_repos=_as_csv(p.get("exclude_repos", defaults.get("exclude_repos", ""))),
                 job_started_hook=str(p.get("job_started_hook", "")).strip(),
                 isolated=p.get("isolated", False),
+                job_docker=str(p.get("job_docker", "")).strip().lower(),
+                docker_mirror=str(p.get("docker_mirror", "")).strip().rstrip("/"),
                 provider=provider,
                 base_url=str(p.get("base_url", "")).strip().rstrip("/"),
                 main_workflow=p.get("main_workflow", ""),
@@ -483,6 +497,8 @@ def fixed_fields(pool: PoolConfig) -> frozenset[str]:
 
 def _isolated_errors(pool: PoolConfig) -> list[str]:
     if pool.isolated is False:
+        if pool.job_docker or pool.docker_mirror:
+            return [f"Pool '{pool.name}': job_docker and docker_mirror need isolated: true"]
         return []
     prefix = f"Pool '{pool.name}':"
     if pool.isolated is not True:
@@ -498,6 +514,23 @@ def _isolated_errors(pool: PoolConfig) -> list[str]:
         )
     if pool.network_mode != "bridge":
         errors.append(f"{prefix} isolated pools require network_mode: bridge")
+    return errors + _job_docker_errors(pool)
+
+
+def _job_docker_errors(pool: PoolConfig) -> list[str]:
+    prefix = f"Pool '{pool.name}':"
+    errors = []
+    if pool.job_docker and pool.job_docker not in JOB_DOCKER_RUNTIMES:
+        errors.append(
+            f"{prefix} job_docker must be one of {sorted(JOB_DOCKER_RUNTIMES)} (got: "
+            f"'{pool.job_docker}')"
+        )
+    if pool.docker_mirror and not pool.job_docker:
+        errors.append(f"{prefix} docker_mirror needs job_docker")
+    if pool.docker_mirror and not re.fullmatch(
+        r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?", pool.docker_mirror
+    ):
+        errors.append(f"{prefix} docker_mirror must be http(s)://host[:port] (no path)")
     return errors
 
 
