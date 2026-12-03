@@ -12,6 +12,7 @@ config, pools and the resolved EffectiveConfig are the real types.
 import signal
 import threading
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -65,6 +66,7 @@ class Wired:
         self.store = MagicMock(name="store")
         self.github = MagicMock(name="github")
         self.github.is_public_repo.return_value = False
+        self.drain_github_runner = MagicMock(name="drain_github_runner")
         self.docker = MagicMock(name="docker")
         self.scaler = MagicMock(name="scaler")
         self.resolver = MagicMock(name="resolver")
@@ -82,7 +84,8 @@ class Wired:
             "open_store": lambda _url: self.store,
             "ConfigResolver": lambda *_args: self.resolver,
             "TrustedRunnerClient": lambda **_kwargs: self.github,
-            "DockerClient": lambda **_kwargs: self.docker,
+            "DrainingDockerClient": lambda **_kwargs: self.docker,
+            "drain_github_runner": self.drain_github_runner,
             "PoolScaler": lambda *_args, **_kwargs: self.scaler,
         }.items():
             monkeypatch.setattr(daemon, name, value)
@@ -141,10 +144,17 @@ def test_one_failing_pool_does_not_stop_the_others(wired: Wired) -> None:
 def test_aged_cleanup_spares_the_orchestrator_and_protected_containers(wired: Wired) -> None:
     wired.run_one_tick()
 
+    drain_github = wired.docker.cleanup_aged.call_args.kwargs["drain_github"]
     wired.docker.cleanup_aged.assert_called_once_with(
         GLOBAL_CONTAINER_PREFIX,
         60,
         exclude=frozenset({ORCHESTRATOR_CONTAINER, "gh-runner-keep-me"}),
+        drain_github=drain_github,
+    )
+    assert isinstance(drain_github, partial)
+    drain_github("gh-runner-tt-aaaaaaaa")
+    wired.drain_github_runner.assert_called_once_with(
+        wired.github, "gh-runner-tt-aaaaaaaa", pools=wired.effective.pools
     )
 
 

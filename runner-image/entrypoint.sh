@@ -118,16 +118,36 @@ if [[ "${RORCH_PROVIDER:-github}" == "gitea" ]]; then
     export GITEA_RUNNER_REGISTRATION_TOKEN
     # :host = jobs run directly in this container, with its tools and caches, as on GitHub.
     GITEA_LABELS=$(echo "$RUNNER_LABELS" | tr -d ' ' | sed -E 's/([^,]+)/\1:host/g')
+    cat > gitea-drain-check.sh <<'EOF'
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+[[ -f "${BASH_SOURCE[0]%/*}/.rorch-drain" ]] || exit 0
+
+# The ephemeral poller runs this hook synchronously between fetches. Signal
+# the daemon here so an outstanding fetch can return and run its job first.
+kill -TERM "$PPID"
+exit 1
+EOF
+    chmod 0700 gitea-drain-check.sh
     cat > gitea-runner.yaml <<EOF
 log:
   level: info
 runner:
   file: .runner
   capacity: 1
+  shutdown_timeout: 6h
 cache:
   enabled: false
 host:
   workdir_parent: ${PWD}/_work
+health_check:
+  enabled: true
+  min_free_disk_space_mb: 1
+  script: ${PWD}/gitea-drain-check.sh
+  # A cached success could admit another fetch after the marker is written.
+  interval: 1ns
 EOF
     gitea-runner register --no-interactive --config gitea-runner.yaml \
         --instance "${GITEA_URL%/}" --name "${RUNNER_NAME}" --labels "$GITEA_LABELS" --ephemeral

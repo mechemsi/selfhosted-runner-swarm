@@ -669,20 +669,24 @@ With federation on and a fresh peer, `queued` is this host's share of the queue 
 
 ### Runner age limits
 
-When `max_runner_lifetime` is positive, RORCH reaps idle runners at that age in minutes.
-Busy runners have a separate 360-minute limit. Both limits use the container's age.
-Gitea's ephemeral runner consumes its registration when it accepts a job, so RORCH
-can identify assigned jobs even between steps.
-If Docker cannot inspect an old runner's processes, RORCH waits until its next inspection.
-Two failed inspections past the applicable limit trigger removal. Runners the aged reaper
-previously saw running a job get the 360-minute limit while inspection is unavailable.
+When `max_runner_lifetime` is positive, RORCH requests a drain for idle runners at that
+age in minutes. For GitHub, RORCH requests deregistration from the configured pool's
+runner scope and lets the listener exit. For Gitea, the runner image checks for the
+drain request between task fetches. A fetch already in progress can deliver a task, and
+the ephemeral runner then finishes that task and exits. Pre-drain Gitea images can
+finish jobs normally and remain eligible for forced removal at the hard ceiling.
+
+RORCH removes drained containers after they exit. Busy runners have a separate
+360-minute limit, measured from container start like the idle limit. Age-based
+forced removal starts at that ceiling. If process inspection fails, RORCH retries
+once after the applicable force-removal limit.
 Each sweep checks up to four candidates and waits at most 15 seconds before network
 pruning can proceed.
 Set `max_runner_lifetime` to `0` to disable both age limits.
 
-`/api/events` records `aged_busy_spared` when an aged runner is first spared for running
-a job, `aged_busy_kill` when a busy runner reaches its limit, and `aged_kill` for other
-age-based removals.
+`/api/events` records `aged_drain` when the drain request succeeds, `aged_busy_spared`
+when an aged runner is first spared for running a job, `aged_busy_kill` when a busy
+runner is force-removed, and `aged_kill` for other forced age-based removals.
 
 ## Project structure
 

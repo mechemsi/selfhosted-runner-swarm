@@ -14,10 +14,9 @@
 # 0 = unlimited.
 max_total_runners: 0
 
-# Backstop: reap idle runner containers after this many minutes of container age.
-# Busy runners have a separate 360-minute container age limit, including runners
-# previously seen busy whose processes cannot be inspected. After the applicable
-# limit, a failed inspection gets one retry.
+# Backstop: request a drain after this many minutes of idle runner container age.
+# Forced age-based removal starts at the 360-minute busy ceiling. Process
+# inspection failures get one retry after the applicable force-removal limit.
 # 0 = disable both age limits.
 max_runner_lifetime: 0
 
