@@ -364,22 +364,21 @@ class TestCleanupAged:
 
     def test_batch_rotates_past_busy_runners(self, monkeypatch: pytest.MonkeyPatch) -> None:
         names = [f"gh-runner-tt-{index}" for index in range(6)]
-        inspected: list[str] = []
+        worker_commands: list[list[str]] = []
 
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
                 return "\n".join(f"{name}\t31 minutes" for name in names), 0
-            assert args[0] == "top"
-            inspected.append(args[1])
+            worker_commands.append(args)
             return "UID PID CMD\n1000 2 /bin/Runner.Worker", 0
 
         client = DockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
         client.cleanup_aged("gh-runner", 30)
-        assert sorted(inspected) == names[:4]
+        assert sorted(worker_commands) == [["top", name] for name in names[:4]]
 
         client.cleanup_aged("gh-runner", 30)
-        assert sorted(inspected[4:]) == [*names[:2], *names[4:]]
+        assert sorted(worker_commands[4:]) == [["top", name] for name in [*names[:2], *names[4:]]]
 
     def test_sweep_releases_lane_but_retains_retry_state_until_worker_finishes(
         self, monkeypatch: pytest.MonkeyPatch
