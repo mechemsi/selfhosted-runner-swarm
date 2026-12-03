@@ -669,17 +669,12 @@ With federation on and a fresh peer, `queued` is this host's share of the queue 
 
 ### Runner age limits
 
-When `max_runner_lifetime` is positive, RORCH requests a drain for idle runners at that
-age in minutes. For GitHub, RORCH requests deregistration from the configured pool's
-runner scope and lets the listener exit. For Gitea, the runner image checks for the
-drain request between task fetches. A fetch already in progress can deliver a task, and
-the ephemeral runner then finishes that task and exits. Pre-drain Gitea images can
-finish jobs normally and remain eligible for forced removal at the hard ceiling.
-
-RORCH removes drained containers after they exit. Busy runners have a separate
-360-minute limit, measured from container start like the idle limit. Age-based
-forced removal starts at that ceiling. If process inspection fails, RORCH retries
-once after the applicable force-removal limit.
+When `max_runner_lifetime` is positive, RORCH asks GitHub to deregister idle runners
+at that age in minutes, then removes their containers after they exit.
+Busy runners have a separate 360-minute limit. Both limits use the container's age.
+Gitea runners continue accepting work until they exit or reach the force-removal limit.
+Forced removal starts at 360 minutes and honors longer idle limits.
+Two failed inspections past the applicable force-removal limit trigger removal.
 Each sweep checks up to four candidates and waits at most 15 seconds before network
 pruning can proceed.
 Set `max_runner_lifetime` to `0` to disable both age limits.

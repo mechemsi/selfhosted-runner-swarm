@@ -167,12 +167,13 @@ class TestJobDetection:
         monkeypatch.setattr(client, "_capture", capture)
         assert client.has_running_job("c") is expected
 
+    @pytest.mark.regression
     @pytest.mark.parametrize(
-        ("age", "has_registration", "drained", "removed"),
+        ("age", "has_registration", "removed"),
         [
-            pytest.param("31 minutes", False, False, False, id="between-steps"),
-            pytest.param("31 minutes", True, True, False, id="idle"),
-            pytest.param("6 hours", False, False, True, id="busy-ceiling"),
+            pytest.param("31 minutes", False, False, id="between-steps"),
+            pytest.param("31 minutes", True, False, id="idle"),
+            pytest.param("6 hours", False, True, id="busy-ceiling"),
         ],
     )
     def test_aged_daemon_only_runner(
@@ -181,12 +182,9 @@ class TestJobDetection:
         tmp_path: Path,
         age: str,
         has_registration: bool,
-        drained: bool,
         removed: bool,
     ) -> None:
         name = "gh-runner-tt-aaaaaaaa"
-        health_check = tmp_path / "gitea-drain-check.sh"
-        health_check.touch(mode=0o755)
         if has_registration:
             (tmp_path / ".runner").touch()
 
@@ -195,15 +193,11 @@ class TestJobDetection:
                 return f"{name}\t{age}\trunning", 0
             if args == ["top", name]:
                 return IDLE, 0
+            if args[:2] == ["exec", "--user"]:
+                return "gitea", 0
             if args[0] == "exec":
-                command = args[6:] if args[1] == "--user" else args[4:]
                 result = subprocess.run(
-                    command,
-                    cwd=tmp_path,
-                    env={"RORCH_PROVIDER": "gitea"},
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
+                    args[4:], cwd=tmp_path, capture_output=True, text=True, timeout=timeout
                 )
                 return result.stdout.strip(), result.returncode
             return "", 0
@@ -212,12 +206,13 @@ class TestJobDetection:
         client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", capture)
 
-        client.cleanup_aged("gh-runner", 30)
+        drain_github = MagicMock(return_value=True)
+        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        drain_github.assert_not_called()
 
         commands = [call.args[0] for call in capture.call_args_list]
         probe = ["exec", "--workdir", "/home/runner/actions-runner", name, "sh", "-c"]
         assert commands[2][:6] == probe
-        assert (tmp_path / ".rorch-drain").exists() is drained
         assert [args for args in commands if args[0] == "rm"] == (
             [["rm", "-f", "-v", name]] if removed else []
         )

@@ -14,9 +14,9 @@
 # 0 = unlimited.
 max_total_runners: 0
 
-# Backstop: request a drain after this many minutes of idle runner container age.
-# Forced age-based removal starts at the 360-minute busy ceiling. Process
-# inspection failures get one retry after the applicable force-removal limit.
+# Backstop: request a GitHub runner drain after this many minutes of idle container age.
+# Forced age-based removal starts at the 360-minute busy ceiling, and honors a longer
+# configured limit for idle runners. Process inspection failures get one retry.
 # 0 = disable both age limits.
 max_runner_lifetime: 0
 

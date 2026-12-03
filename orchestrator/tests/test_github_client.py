@@ -133,27 +133,24 @@ def _response(data: bytes, headers: dict[str, str], status: int = 200) -> MagicM
 
 
 class TestDrainRunner:
+    @staticmethod
+    def _runner(name: str, busy: bool | None = False) -> MagicMock:
+        data = {"runners": [{"id": 42, "name": name, "busy": busy}], "total_count": 1}
+        return _response(json.dumps(data).encode(), {})
+
+    @pytest.mark.regression
     @pytest.mark.parametrize("delete_status", [204, 422])
     def test_uses_deregistration_result_for_an_idle_runner(
         self, pool: PoolConfig, delete_status: int
     ) -> None:
         name = f"{pool.container_prefix}-cafe0123"
-        idle = _response(
-            json.dumps({"runners": [{"id": 42, "name": name, "busy": False}]}).encode(), {}
-        )
         delete = (
             _response(b"", {}, status=204)
             if delete_status == 204
-            else urllib.error.HTTPError(
-                "https://api.github.com",
-                422,
-                "Runner is still running a job",
-                {},
-                io.BytesIO(b'{"message":"Runner is still running a job"}'),
-            )
+            else urllib.error.HTTPError("", 422, "Runner is still running a job", {}, None)
         )
 
-        with patch("urllib.request.urlopen", side_effect=[idle, delete]) as api:
+        with patch("urllib.request.urlopen", side_effect=[self._runner(name), delete]) as api:
             assert drain_github_runner(GitHubClient(), name, [pool]) is (delete_status == 204)
 
         request, deletion = (call.args[0] for call in api.call_args_list)
@@ -165,11 +162,7 @@ class TestDrainRunner:
         self, pool: PoolConfig, busy: bool | None
     ) -> None:
         name = f"{pool.container_prefix}-cafe0123"
-        data = {"runners": [{"id": 42, "name": name, "busy": busy}]}
-
-        with patch(
-            "urllib.request.urlopen", return_value=_response(json.dumps(data).encode(), {})
-        ) as api:
+        with patch("urllib.request.urlopen", return_value=self._runner(name, busy)) as api:
             assert drain_github_runner(GitHubClient(), name, [pool]) is False
 
         api.assert_called_once()
@@ -177,11 +170,9 @@ class TestDrainRunner:
     def test_resolves_repository_scope_for_personal_runner(self, personal_pool: PoolConfig) -> None:
         repo = "repo-with-dashes"
         name = f"{personal_pool.for_repository(repo).container_prefix}-cafe0123"
-        data = {"runners": [{"id": 42, "name": name, "busy": False}]}
-
         with patch(
             "urllib.request.urlopen",
-            side_effect=[_response(json.dumps(data).encode(), {}), _response(b"", {}, status=204)],
+            side_effect=[self._runner(name), _response(b"", {}, status=204)],
         ) as api:
             assert drain_github_runner(GitHubClient(), name, [personal_pool])
 
@@ -202,11 +193,9 @@ class TestDrainRunner:
     def test_uses_the_trusted_group_to_find_the_jit_runner(self, pool: PoolConfig) -> None:
         pool = replace(pool, main_runner_group_id=12)
         name = f"{pool.container_prefix}-cafe0123"
-        data = {"runners": [{"id": 42, "name": name, "busy": False}], "total_count": 1}
-
         with patch(
             "urllib.request.urlopen",
-            side_effect=[_response(json.dumps(data).encode(), {}), _response(b"", {}, status=204)],
+            side_effect=[self._runner(name), _response(b"", {}, status=204)],
         ) as api:
             assert drain_github_runner(GitHubClient(), name, [pool])
 

@@ -19,13 +19,6 @@ from rorch.store import EVENT_AGED_BUSY_SPARED, EVENT_AGED_DRAIN, Store
 
 log = logging.getLogger(__name__)
 EXITED_AGE = -1.0
-REQUEST_AGED_DRAIN = """
-if [ "${RORCH_PROVIDER:-github}" = gitea ]; then
-    test -x ./gitea-drain-check.sh && touch .rorch-drain && echo gitea
-else
-    echo github
-fi
-"""
 
 
 class DrainingDockerClient(DockerClient):
@@ -146,6 +139,8 @@ class DrainingDockerClient(DockerClient):
         super().cleanup_stuck(prefix, online_names | self._aged_draining, timeout_minutes)
 
     def _request_aged_drain(self, name: str) -> bool:
+        if self._drain_github is None:
+            return False
         provider, code = self._capture(
             [
                 "exec",
@@ -156,12 +151,8 @@ class DrainingDockerClient(DockerClient):
                 name,
                 "sh",
                 "-c",
-                REQUEST_AGED_DRAIN,
+                'printf "%s" "${RORCH_PROVIDER:-github}"',
             ],
             timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT,
         )
-        if code != 0:
-            return False
-        if provider == "gitea":
-            return True
-        return provider == "github" and self._drain_github is not None and self._drain_github(name)
+        return code == 0 and provider == "github" and self._drain_github(name)
