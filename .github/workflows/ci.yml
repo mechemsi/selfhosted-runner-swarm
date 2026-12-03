@@ -312,6 +312,9 @@ jobs:
             exit 1
           }
 
+      - name: Refresh a completed stock Node toolcache
+        run: bash runner-image/test-toolcache.sh gh-runner:ci-${{ github.sha }}
+
       # Same policy as ci.yml image-scan and the release scan: HIGH is
       # reported, a fixable CRITICAL fails the build. The orchestrator image is
       # scanned by image-scan on every PR that touches it.
