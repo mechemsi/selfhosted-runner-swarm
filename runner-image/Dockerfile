@@ -75,7 +75,8 @@ tar -xJf "$tmp_dir/node.tar.xz" --strip-components=1 -C "$node_dir"
 # Replace affected bundled dependencies within npm's supported major ranges.
 npm install --global --prefix="$node_dir" --ignore-scripts --no-audit --no-fund npm@10.9.11
 npm_modules="$node_dir/lib/node_modules/npm/node_modules"
-for spec in cross-spawn@7.1.2 brace-expansion@2.1.8 ip-address@10.7.7 picomatch@4.0.7 tar@7.5.24; do
+set -- cross-spawn@7.1.2 brace-expansion@2.1.8 ip-address@10.7.7 picomatch@4.0.7 tar@7.5.24
+for spec in "$@"; do
     name="${spec%@*}"
     version="${spec##*@}"
     npm pack --ignore-scripts --pack-destination "$tmp_dir" --silent "$spec"
@@ -90,6 +91,7 @@ printf '7.1.0\n%s\n' "$cross_spawn_version" | sort -V -C
 test "$(node --version)" = "v${NODE_VERSION}"
 test "$(npm --version)" = 10.9.11
 test "$(npx --version)" = 10.9.11
+printf '%s\n' "npm@$(npm --version)" "$@" > "$node_dir/.rorch-revision"
 touch "${node_dir}.complete"
 rm -rf "${tmp_dir:?}"
 EOF
