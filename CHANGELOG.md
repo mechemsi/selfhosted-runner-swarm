@@ -1,3 +1,9 @@
+## [1.6.4](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.3...v1.6.4) (2026-12-03)
+
+### Bug Fixes
+
+* **reaper:** preserve busy runners during inspection failures (CF-270) ([#61](https://github.com/mechemsi/selfhosted-runner-swarm/issues/61)) ([4594da7](https://github.com/mechemsi/selfhosted-runner-swarm/commit/4594da7559e90fb73fbd1c5d61dfb3b9e880a84b))
+
 ## [1.6.3](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.2...v1.6.3) (2026-11-30)
 
 ### Bug Fixes
