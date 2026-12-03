@@ -241,8 +241,9 @@ class TestCleanupAged:
         assert commands == ["ps", "top", "exec", "ps", "ps"]
 
     @pytest.mark.regression
+    @pytest.mark.parametrize("updated_limit", [30, 60, 0])
     def test_drain_waits_for_a_job_assigned_after_inspection(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, updated_limit: int
     ) -> None:
         name = "gh-runner-tt-aaaaaaaa"
         state = "running"
@@ -252,7 +253,8 @@ class TestCleanupAged:
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             commands.append(args)
             if args[0] == "ps":
-                return f"{name}\t31 minutes\t{state}", 0
+                suffix = f"\t{state}" if "{{.State}}" in args[-1] else ""
+                return f"{name}\t31 minutes{suffix}", 0
             if args[0] == "top":
                 return f"UID PID CMD\n1000 2 /bin/{process}", 0
             return ("github" if args[0] == "exec" else ""), 0
@@ -265,18 +267,28 @@ class TestCleanupAged:
 
         client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
-        for _ in range(2):
-            client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", updated_limit, drain_github=drain_github)
         assert process == "Runner.Worker"
-        assert [args[0] for args in commands] == ["ps", "top", "exec", "ps", "top"]
+        expected = ["ps", "top", "exec", "ps"]
+        if updated_limit == 30:
+            expected.append("top")
+        assert [args[0] for args in commands] == expected
+        process = "Runner.Listener"
+        client.cleanup_stuck("gh-runner-tt", set())
+        assert [args[0] for args in commands] == [*expected, "ps"]
 
         state = "exited"
-        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", updated_limit, drain_github=drain_github)
         assert [args for args in commands if args[0] == "rm"] == [["rm", "-v", name]]
 
-    @pytest.mark.parametrize("provider", ["github", "gitea"])
+    @pytest.mark.regression
+    @pytest.mark.parametrize(
+        ("provider", "age", "idle_limit"),
+        [("github", "31 minutes", 30), ("gitea", "31 minutes", 30), ("github", "8 hours", 480)],
+    )
     def test_failed_drain_retries_without_forcing_removal(
-        self, monkeypatch: pytest.MonkeyPatch, provider: str
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, age: str, idle_limit: int
     ) -> None:
         name = "gh-runner-tt-aaaaaaaa"
         commands: list[str] = []
@@ -285,7 +297,7 @@ class TestCleanupAged:
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             commands.append(args[0])
             if args[0] == "ps":
-                return f"{name}\t31 minutes\trunning", 0
+                return f"{name}\t{age}\trunning", 0
             if args[0] == "exec":
                 return provider, 0
             return "", 0
@@ -296,12 +308,13 @@ class TestCleanupAged:
 
         client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
-        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
-        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", idle_limit, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", idle_limit, drain_github=drain_github)
 
         assert commands == ["ps", "top", "exec"] * 2
         assert requests == ([name, name] if provider == "github" else [])
 
+    @pytest.mark.regression
     @pytest.mark.parametrize(
         ("age", "process", "idle_limit", "event", "removed"),
         [
@@ -313,6 +326,9 @@ class TestCleanupAged:
             pytest.param("6 hours", "Runner.Worker", 30, "aged_busy_kill", True, id="busy-ceiling"),
             pytest.param("7 hours", "Runner.Worker", 480, "aged_busy_kill", True, id="own-limit"),
             pytest.param("7 hours", "Runner.Listener", 480, None, False, id="long-idle-limit"),
+            pytest.param(
+                "8 hours", "Runner.Listener", 480, "aged_drain", False, id="at-long-idle-limit"
+            ),
         ],
     )
     def test_age_policy_checks_for_a_job(

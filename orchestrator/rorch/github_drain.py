@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Mechemsi. All rights reserved.
 # Licensed under the MIT License. See LICENSE file in the project root.
 
-"""Stop GitHub job admission for aged runners."""
+"""Resolve and force-remove an idle GitHub runner registration."""
 
 import re
 import urllib.parse
@@ -11,7 +11,11 @@ from rorch.github_client import GitHubClient
 
 
 def drain_github_runner(client: GitHubClient, name: str, pools: list[PoolConfig]) -> bool:
-    """Ask GitHub to deregister an idle runner and let its listener exit."""
+    """Force-remove a registration that was idle at the time of the read.
+
+    The maintenance loop must leave this unwired. GitHub may assign a job
+    before the DELETE, and its listener can cancel the job after deregistration.
+    """
     pool = _drain_pool(name, pools)
     if pool is None:
         return False
@@ -27,8 +31,6 @@ def drain_github_runner(client: GitHubClient, name: str, pools: list[PoolConfig]
     if len(matches) != 1 or matches[0].get("busy") is not False:
         return False
     runner_id = matches[0].get("id")
-    # GitHub can reject deletion once a job is assigned. A stale idle read
-    # never authorizes local termination, even after a successful deletion.
     return type(runner_id) is int and runner_id > 0 and client.deregister_runner(pool, runner_id)
 
 

@@ -12,13 +12,13 @@ config, pools and the resolved EffectiveConfig are the real types.
 import signal
 import threading
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 import rorch.__main__ as daemon
+from rorch.aged_runners import DrainingDockerClient
 from rorch.config import PoolConfig
 from rorch.docker_client import ORCHESTRATOR_CONTAINER
 from rorch.errors import DockerInventoryError
@@ -66,7 +66,6 @@ class Wired:
         self.store = MagicMock(name="store")
         self.github = MagicMock(name="github")
         self.github.is_public_repo.return_value = False
-        self.drain_github_runner = MagicMock(name="drain_github_runner")
         self.docker = MagicMock(name="docker")
         self.scaler = MagicMock(name="scaler")
         self.resolver = MagicMock(name="resolver")
@@ -85,7 +84,6 @@ class Wired:
             "ConfigResolver": lambda *_args: self.resolver,
             "TrustedRunnerClient": lambda **_kwargs: self.github,
             "DrainingDockerClient": lambda **_kwargs: self.docker,
-            "drain_github_runner": self.drain_github_runner,
             "PoolScaler": lambda *_args, **_kwargs: self.scaler,
         }.items():
             monkeypatch.setattr(daemon, name, value)
@@ -144,18 +142,35 @@ def test_one_failing_pool_does_not_stop_the_others(wired: Wired) -> None:
 def test_aged_cleanup_spares_the_orchestrator_and_protected_containers(wired: Wired) -> None:
     wired.run_one_tick()
 
-    drain_github = wired.docker.cleanup_aged.call_args.kwargs["drain_github"]
     wired.docker.cleanup_aged.assert_called_once_with(
         GLOBAL_CONTAINER_PREFIX,
         60,
         exclude=frozenset({ORCHESTRATOR_CONTAINER, "gh-runner-keep-me"}),
-        drain_github=drain_github,
     )
-    assert isinstance(drain_github, partial)
-    drain_github("gh-runner-tt-aaaaaaaa")
-    wired.drain_github_runner.assert_called_once_with(
-        wired.github, "gh-runner-tt-aaaaaaaa", pools=wired.effective.pools
-    )
+
+
+@pytest.mark.regression
+def test_maintenance_leaves_live_github_registration_intact(
+    wired: Wired, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = f"{wired.pools[0].container_prefix}-aaaaaaaa"
+    commands: list[list[str]] = []
+
+    def capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+        if args[0] == "ps":
+            return f"{name}\t8 hours\trunning", 0
+        commands.append(args)
+        if args[0] == "top":
+            return "UID PID CMD\n1000 2 /bin/Runner.Listener", 0
+        return "github", 0
+
+    docker = DrainingDockerClient()
+    monkeypatch.setattr(docker, "_capture", capture)
+    runtime = MagicMock(docker=docker, github=wired.github)
+    daemon._cleanup(runtime, replace(wired.effective, max_runner_lifetime=480, paused=True))
+
+    assert runtime.github.mock_calls == []
+    assert [args[0] for args in commands if args[0] in {"top", "rm"}] == ["top"]
 
 
 def test_failed_aged_cleanup_does_not_stop_the_loop(wired: Wired) -> None:

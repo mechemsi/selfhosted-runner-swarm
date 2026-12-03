@@ -8,7 +8,6 @@ import os
 import signal
 import threading
 from dataclasses import dataclass
-from functools import partial
 from types import FrameType
 
 from rorch import hostmetrics, server
@@ -28,7 +27,6 @@ from rorch.errors import DockerInventoryError
 from rorch.federation import Federation, build_snapshot, create_peer_app
 from rorch.gitea_client import ForgeClients
 from rorch.github_client import DEFAULT_MAX_CONCURRENT_REQUESTS, GitHubClient
-from rorch.github_drain import drain_github_runner
 from rorch.lanes import TickLanes
 from rorch.resolver import ConfigResolver, EffectiveConfig
 from rorch.scaler import GLOBAL_CONTAINER_PREFIX, PoolScaler
@@ -362,11 +360,11 @@ def _submit_pool_ticks(scaler: PoolScaler, effective: EffectiveConfig, lanes: Ti
 
 def _cleanup(runtime: Runtime, effective: EffectiveConfig) -> None:
     try:
+        # GitHub's runner DELETE is forced removal. It can race a new assignment.
         runtime.docker.cleanup_aged(
             GLOBAL_CONTAINER_PREFIX,
             effective.max_runner_lifetime,
             exclude=frozenset({ORCHESTRATOR_CONTAINER}) | effective.protected,
-            drain_github=partial(drain_github_runner, runtime.github, pools=effective.pools),
         )
     except Exception:
         log.error("Aged-runner cleanup failed", exc_info=True)

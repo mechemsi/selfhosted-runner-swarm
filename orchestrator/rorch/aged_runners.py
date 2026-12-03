@@ -50,8 +50,6 @@ class DrainingDockerClient(DockerClient):
                 return
             # Timed-out workers must keep their original pool configuration.
             self._drain_github = drain_github
-            if max_minutes <= 0:
-                self._aged_draining.clear()
             self._cleanup_aged(prefix, max_minutes, exclude)
         finally:
             self._aged_sweep_lock.release()
@@ -60,16 +58,14 @@ class DrainingDockerClient(DockerClient):
     def _aged_candidates(
         self, prefix: str, max_minutes: int, exclude: frozenset[str]
     ) -> dict[str, float] | None:
+        if max_minutes <= 0 and not self._aged_draining:
+            return {}
         out, code = self._capture(
             [
                 "ps",
                 "--all",
                 "--filter",
                 f"name=^{prefix}-",
-                "--filter",
-                "status=running",
-                "--filter",
-                "status=exited",
                 "--format",
                 "{{.Names}}\t{{.RunningFor}}\t{{.State}}",
             ],
@@ -79,15 +75,19 @@ class DrainingDockerClient(DockerClient):
             return None
 
         candidates: dict[str, float] = {}
+        present: set[str] = set()
         for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) != 3:
                 continue
             name, running_for, state = parts
+            present.add(name)
             if name in exclude:
                 continue
             if state == "exited" and name in self._aged_draining:
                 candidates[name] = EXITED_AGE
+            if max_minutes <= 0:
+                continue
             minutes = _parse_running_minutes(running_for)
             if (
                 state == "running"
@@ -95,7 +95,12 @@ class DrainingDockerClient(DockerClient):
                 and minutes >= min(max_minutes, BUSY_RUNNER_MAX_MINUTES)
             ):
                 candidates[name] = minutes
-        self._aged_draining.intersection_update(candidates)
+        disappeared = {
+            name
+            for name in self._aged_draining
+            if name.startswith(f"{prefix}-") and name not in present
+        }
+        self._aged_draining.difference_update(disappeared)
         return candidates
 
     @override
@@ -108,6 +113,18 @@ class DrainingDockerClient(DockerClient):
         else:
             self._drain_idle_runner(name, idle_limit)
 
+    @override
+    def _aged_idle_removal(self, name: str, idle_limit: int) -> tuple[str, str] | None:
+        if name in self._aged_draining:
+            return None
+        if idle_limit > BUSY_RUNNER_MAX_MINUTES:
+            provider = self._runner_provider(name)
+            if provider == "github" and self._drain_github is not None:
+                self._drain_runner(name, idle_limit)
+            if provider != "gitea":
+                return None
+        return super()._aged_idle_removal(name, idle_limit)
+
     def _drain_idle_runner(self, name: str, idle_limit: int) -> None:
         self._aged_uninspected.discard(name)
         running_job = self.has_running_job(name)
@@ -116,7 +133,12 @@ class DrainingDockerClient(DockerClient):
             log.info("Aged: sparing %s, %s", name, reason)
             self._record_aged(EVENT_AGED_BUSY_SPARED, name, reason)
             self._aged_busy_spared.add(name)
-        elif running_job is False and name not in self._aged_draining:
+        elif (
+            running_job is False
+            and name not in self._aged_draining
+            and self._drain_github is not None
+            and self._runner_provider(name) == "github"
+        ):
             self._drain_runner(name, idle_limit)
 
     def _drain_runner(self, name: str, idle_limit: int) -> None:
@@ -125,7 +147,8 @@ class DrainingDockerClient(DockerClient):
         self._aged_draining.add(name)
         requested = False
         try:
-            requested = self._request_aged_drain(name)
+            if self._drain_github is not None:
+                requested = self._drain_github(name)
         finally:
             if not requested:
                 self._aged_draining.discard(name)
@@ -138,9 +161,7 @@ class DrainingDockerClient(DockerClient):
     def cleanup_stuck(self, prefix: str, online_names: set[str], timeout_minutes: int = 8) -> None:
         super().cleanup_stuck(prefix, online_names | self._aged_draining, timeout_minutes)
 
-    def _request_aged_drain(self, name: str) -> bool:
-        if self._drain_github is None:
-            return False
+    def _runner_provider(self, name: str) -> str | None:
         provider, code = self._capture(
             [
                 "exec",
@@ -155,4 +176,4 @@ class DrainingDockerClient(DockerClient):
             ],
             timeout=DOCKER_CLEANUP_COMMAND_TIMEOUT,
         )
-        return code == 0 and provider == "github" and self._drain_github(name)
+        return provider if code == 0 else None

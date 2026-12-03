@@ -669,19 +669,20 @@ With federation on and a fresh peer, `queued` is this host's share of the queue 
 
 ### Runner age limits
 
-When `max_runner_lifetime` is positive, RORCH asks GitHub to deregister idle runners
-at that age in minutes, then removes their containers after they exit.
 Busy runners have a separate 360-minute limit. Both limits use the container's age.
-Gitea runners continue accepting work until they exit or reach the force-removal limit.
-Forced removal starts at 360 minutes and honors longer idle limits.
-Two failed inspections past the applicable force-removal limit trigger removal.
+GitHub runners keep accepting work until they exit or reach the 360-minute force-removal
+limit when `max_runner_lifetime` is 360 minutes or less. With a longer configured limit,
+an idle GitHub runner stays up at that limit because GitHub's deregistration endpoint can
+cancel a newly assigned job. Gitea idle force-removal starts at 360 minutes and honors
+longer idle limits. Two failed inspections past the applicable force-removal limit
+trigger removal.
 Each sweep checks up to four candidates and waits at most 15 seconds before network
 pruning can proceed.
 Set `max_runner_lifetime` to `0` to disable both age limits.
 
-`/api/events` records `aged_drain` when the drain request succeeds, `aged_busy_spared`
-when an aged runner is first spared for running a job, `aged_busy_kill` when a busy
-runner is force-removed, and `aged_kill` for other forced age-based removals.
+`/api/events` records `aged_busy_spared` when an aged runner is first spared for
+running a job, `aged_busy_kill` when a busy runner is force-removed, and `aged_kill`
+for other forced age-based removals.
 
 ## Project structure
 
