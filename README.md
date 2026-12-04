@@ -651,18 +651,23 @@ When a runner container is gone, the proxy closes its socket and removes what st
 label. Without the proxy running, a docker_proxy pool starts no runners (`docker proxy not
 running` in the event log); set `docker_proxy: false` to go back to the host socket.
 
-Images: the store stays shared (CI images built by one job are reused by the next, which is
-where the speed comes from), but a job cannot tag, import, load or delete rorch's own image
-names (`RORCH_PROXY_PROTECTED_IMAGES`), image prunes skip `rorch.keep=true`, and proxied runners
-start by the digest the registry serves for their image (`rorch/registry.py`, re-checked every
-10 minutes, last known digest kept through a registry outage), so a lookalike tag is never run.
-Builds: query options are allow-listed (no `remote`, legacy builder, isolation or host/foreign
-network); `/info` is trimmed and `/system/df` refused. The toolcache is per pool
-(`/opt/runner-cache/<pool>/toolcache`), like the package caches.
+Images: the store stays shared for reading (CI images pulled or built by one job are reused by
+the next, which is where the speed comes from), but a job writes only inside its own namespace
+`rorch-job/<runner name>/...` (`$RUNNER_NAME` in the job), as Docker normalizes names: tag,
+commit, stdin import, `/build` `t=` and `outputs` names, and deletes. Deletes and tag sources are
+resolved by inspect, and refused if any of the image's names is outside the namespace or it carries
+`rorch.keep`. Image loads, URL imports, and pulls, pushes or logins to non-public registries are
+refused. Proxied runners start by the registry digest of their image (`rorch/registry.py`,
+re-checked every 10 minutes, last known digest kept through a registry outage), and a
+`docker_proxy` pool with a local runner image tag fails config validation.
+Every endpoint, query key and body field the proxy forwards is listed in
+`rorch/dockerproxy/policy.py` (routes) and `schema.py`; anything else is refused. `/info` is
+trimmed and `/system/df` refused. The toolcache is per pool (`/opt/runner-cache/<pool>/toolcache`).
 
-What it does not cover: jobs of one pool still share that pool's caches, and every job can
-retag images other jobs pull by tag; BuildKit (`/grpc`) carries a build's tags, remote context
-and network mode inside gRPC, out of the proxy's sight, so set
+What it does not cover: jobs of one pool share that pool's caches; BuildKit (`/grpc`) carries a
+build's tags, exports, remote context and network mode inside gRPC, out of the proxy's sight, so
+`docker build -t <any name>` and compose builds are not namespace-checked (pin what you run by
+digest) and set
 `"builder": {"entitlements": {"network-host": false, "device": false}}` in daemon.json;
 `docker buildx create --driver docker-container` (setup-buildx-action's default) needs a
 privileged container and is refused, use `driver: docker`.

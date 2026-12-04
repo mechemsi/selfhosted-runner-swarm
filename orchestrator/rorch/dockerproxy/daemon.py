@@ -11,6 +11,7 @@ from urllib.parse import quote, urlencode
 from rorch.dockerproxy.policy import OWNER_LABEL, RefusedError
 
 INSPECT_PATHS = {
+    "images": "/images/{ref}/json",
     "containers": "/containers/{ref}/json",
     "exec": "/exec/{ref}/json",
     "networks": "/networks/{ref}",
@@ -69,13 +70,17 @@ class Daemon:
     async def inspect(self, kind: str, ref: str) -> dict[str, Any] | None:
         if not ref:
             return None
-        status, content = await self.request("GET", INSPECT_PATHS[kind].format(ref=quote(ref)))
+        path = INSPECT_PATHS[kind].format(ref=quote(ref, safe="/:@"))
+        status, content = await self.request("GET", path)
         if status == 404:
             return None
         if status != 200:
             raise RefusedError(502, f"rorch docker proxy: daemon answered {status} to a lookup")
         data = json.loads(content)
         return data if isinstance(data, dict) else None
+
+    async def image(self, ref: str) -> dict[str, Any] | None:
+        return await self.inspect("images", ref)
 
     async def create_volume(self, name: str, labels: dict[str, str]) -> bool:
         status, _ = await self.request("POST", "/volumes/create", {"Name": name, "Labels": labels})

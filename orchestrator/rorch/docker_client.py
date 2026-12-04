@@ -788,8 +788,10 @@ class DockerClient:
         Proxied jobs share this daemon's image store and can build or tag images; a
         runner started by digest can only be the image the registry serves.
         """
-        if not _is_registry_ref(image) or "@" in image:
+        if "@sha256:" in image:
             return image
+        if not _is_registry_ref(image):
+            return None
         cached = self._digests.get(image)
         if cached and time.monotonic() - cached[1] < DIGEST_TTL:
             return f"{image}@{cached[0]}"

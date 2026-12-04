@@ -4,7 +4,7 @@
 import asyncio
 import json
 from typing import Any
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 import pytest
 
@@ -34,6 +34,35 @@ MINE_ID = "a" * 64
 THEIRS_ID = "b" * 64
 EXEC_MINE = "c" * 64
 EXEC_THEIRS = "d" * 64
+NS = f"rorch-job/{ME}"
+MY_IMAGE = "e" * 64
+RUNNER_IMAGE_ID = "f" * 64
+SHARED_IMAGE = "9" * 64
+IMAGES: dict[str, dict[str, Any]] = {
+    MY_IMAGE: {"Id": f"sha256:{MY_IMAGE}", "RepoTags": [f"{NS}/app:1"], "RepoDigests": []},
+    RUNNER_IMAGE_ID: {
+        "Id": f"sha256:{RUNNER_IMAGE_ID}",
+        "RepoTags": ["ghcr.io/mechemsi/rorch-runner:1.7.0"],
+        "RepoDigests": ["ghcr.io/mechemsi/rorch-runner@sha256:" + "8" * 64],
+        "Config": {"Labels": {"rorch.keep": "true"}},
+    },
+    SHARED_IMAGE: {
+        "Id": f"sha256:{SHARED_IMAGE}",
+        "RepoTags": [f"{NS}/mixed:1", "node:22"],
+        "RepoDigests": [],
+    },
+}
+IMAGE_REFS = {
+    f"{NS}/app:1": MY_IMAGE,
+    f"docker.io/{NS}/app:1": MY_IMAGE,
+    "sha256:" + MY_IMAGE: MY_IMAGE,
+    "ghcr.io/mechemsi/rorch-runner:1.7.0": RUNNER_IMAGE_ID,
+    RUNNER_IMAGE_ID[:12]: RUNNER_IMAGE_ID,
+    "sha256:" + RUNNER_IMAGE_ID: RUNNER_IMAGE_ID,
+    "ghcr.io/mechemsi/rorch-runner@sha256:" + "8" * 64: RUNNER_IMAGE_ID,
+    f"{NS}/mixed:1": SHARED_IMAGE,
+    "node:22": SHARED_IMAGE,
+}
 
 
 class FakeDaemon:
@@ -59,6 +88,10 @@ class FakeDaemon:
 
     async def inspect(self, kind: str, ref: str) -> dict[str, Any] | None:
         return self.objects.get((kind, ref))
+
+    async def image(self, ref: str) -> dict[str, Any] | None:
+        image_id = IMAGE_REFS.get(ref)
+        return IMAGES[image_id] if image_id else None
 
     async def info(self) -> dict[str, Any]:
         return {"ServerVersion": "29.9.3", "Containers": 40, "Images": 300, "Name": "host"}
@@ -318,7 +351,7 @@ def test_rewrites_owned_calls_to_the_full_id() -> None:
     assert decide("POST", "/networks/mynet/connect", {"Container": "mine"}).path == (
         "/networks/" + "n" * 64 + "/connect"
     )
-    commit = decide("POST", "/commit", query="container=mine&repo=x")
+    commit = decide("POST", "/commit", query=f"container=mine&repo={NS}/x")
     assert ("container", MINE_ID) in parse_qsl(commit.query or "")
     assert decide("POST", f"/exec/{EXEC_MINE}/start") == Decision()
 
@@ -341,18 +374,21 @@ def test_adds_the_owner_filter_to_lists_and_prunes() -> None:
         ("GET", "/_ping"),
         ("HEAD", "/_ping"),
         ("GET", "/version"),
-        ("POST", "/images/create"),
         ("GET", "/images/ghcr.io/mechemsi/x:1/json"),
-        ("POST", "/images/node:22/tag"),
-        ("DELETE", "/images/cfieds-ci:abc"),
         ("POST", "/build"),
         ("POST", "/grpc"),
         ("POST", "/session"),
-        ("POST", "/auth"),
     ],
 )
 def test_passes_shared_calls(method: str, path: str) -> None:
     assert decide(method, path) == Decision()
+
+
+def test_registry_login_and_pulls_only_reach_public_registries() -> None:
+    assert decide("POST", "/auth", {"serveraddress": "ghcr.io", "username": "u"}) == Decision()
+    assert refused("POST", "/auth", {"serveraddress": "192.168.1.184:3000"}).status == 403
+    assert refused("POST", "/images/create", query="fromImage=192.168.1.97:8006/x").status == 403
+    assert refused("POST", "/images/registry.lan/x/push").status == 403
 
 
 def test_allows_tmpfs_volumes_and_own_names() -> None:
@@ -376,15 +412,16 @@ def test_split_version() -> None:
     ("method", "path", "query"),
     [
         ("POST", "/images/node:22/tag", "repo=ghcr.io/mechemsi/rorch-runner&tag=1.7.0"),
-        ("POST", "/images/ghcr.io/mechemsi/rorch-runner:1.7.0/tag", "repo=x&tag=y"),
+        ("POST", f"/images/{NS}/app:1/tag", "repo=node&tag=22"),
         ("DELETE", "/images/ghcr.io/mechemsi/rorch-runner:1.7.0", ""),
-        ("DELETE", "/images/ghcr.io/mechemsi/rorch-orchestrator:v1.7.0", ""),
         ("POST", "/build", "t=ghcr.io/mechemsi/rorch-runner:1.7.0"),
+        ("POST", "/build", "t=cfieds-ci:abc"),
         ("POST", "/images/create", "fromSrc=-&repo=ghcr.io/mechemsi/rorch-runner&tag=1.7.0"),
+        ("POST", "/commit", "container=mine&repo=node&tag=22"),
         ("POST", "/images/load", ""),
     ],
 )
-def test_finding1_refuses_writing_rorchs_own_image_names(
+def test_finding1_writes_only_into_the_runners_namespace(
     method: str, path: str, query: str
 ) -> None:
     assert refused(method, path, query=query).status == 403
@@ -414,7 +451,7 @@ def test_finding2_build_options_are_allow_listed(query: str) -> None:
 
 
 def test_finding2_normal_builds_pass() -> None:
-    query = "t=cfieds-ci:abc&networkmode=default&version=2&buildargs={}&extrahosts=a:1.2.3.4"
+    query = f"t={NS}/ci:abc&networkmode=default&version=2&buildargs={{}}&extrahosts=a:1.2.3.4"
     assert decide("POST", "/build", query=query) == Decision()
 
 
@@ -442,4 +479,124 @@ def test_finding4_no_url_imports(query: str) -> None:
 
 def test_finding4_pull_and_stdin_import_pass() -> None:
     assert decide("POST", "/images/create", query="fromImage=postgres&tag=16") == Decision()
-    assert decide("POST", "/images/create", query="fromSrc=-&repo=mine&tag=1") == Decision()
+    assert decide("POST", "/images/create", query=f"fromSrc=-&repo={NS}/i&tag=1") == Decision()
+
+
+# ── second review round 2026-12-04: namespace, not a denylist ───────────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "index.docker.io/ghcr.io/mechemsi/rorch-runner:1",
+        "GHCR.IO/mechemsi/rorch-runner:1.7.0",
+        "ghcr.io/MECHEMSI/rorch-runner:1.7.0",
+        "ghcr.io/mechemsi/rorch-runnerx:1",
+        "rorch-runner",
+        "RORCH-JOB/" + ME + "/x",
+        f"rorch-job/{ME}x/app",
+        f"rorch-job/{ME}",
+        f"evil.io/rorch-job/{ME}/app",
+        f"localhost/rorch-job/{ME}/app",
+    ],
+)
+def test_round2a_lookalike_names_are_not_the_namespace(name: str) -> None:
+    repo, _, tag = (
+        name.rpartition(":")
+        if name.count(":") and "/" not in name.rpartition(":")[2]
+        else (name, "", "")
+    )
+    assert refused("POST", f"/images/{NS}/app:1/tag", query=f"repo={repo}&tag={tag}").status == 403
+    assert refused("POST", "/build", query=f"t={name}").status == 403
+
+
+@pytest.mark.parametrize(
+    "name", [f"{NS}/app:2", f"docker.io/{NS}/app", f"index.docker.io/{NS}/a/b:c"]
+)
+def test_round2a_names_in_the_namespace_are_writable(name: str) -> None:
+    assert decide("POST", "/build", query=f"t={name}") == Decision()
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        '[{"Type":"moby","Attrs":{"name":"ghcr.io/mechemsi/rorch-runner:1.7.0"}}]',
+        f'[{{"Type":"moby","Attrs":{{"name":"{NS}/ok,node:22"}}}}]',
+        '[{"Type":"image","Attrs":{"name":"node:22","push":"true"}}]',
+        '[{"Type":"local","Attrs":{"dest":"/etc"}}]',
+        '[{"Type":"tar","Attrs":{}}]',
+        '[{"Type":"moby","Attrs":{},"Extra":1}]',
+        "not json",
+        '{"Type":"moby"}',
+    ],
+)
+def test_round2b_build_outputs_are_checked(outputs: str) -> None:
+    assert refused("POST", "/build", query=urlencode({"outputs": outputs})).status in (400, 403)
+
+
+def test_round2b_default_and_own_outputs_pass() -> None:
+    for outputs in [
+        '[{"Type":"moby","Attrs":{}}]',
+        f'[{{"Type":"moby","Attrs":{{"name":"{NS}/a"}}}}]',
+    ]:
+        assert decide("POST", "/build", query=urlencode({"outputs": outputs})) == Decision()
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        RUNNER_IMAGE_ID[:12],
+        "sha256:" + RUNNER_IMAGE_ID,
+        "ghcr.io/mechemsi/rorch-runner@sha256:" + "8" * 64,
+        f"{NS}/mixed:1",
+        "node:22",
+    ],
+)
+def test_round2c_delete_and_tag_source_resolve_the_image(ref: str) -> None:
+    assert refused("DELETE", f"/images/{ref}").status == 403
+    assert refused("POST", f"/images/{ref}/tag", query=f"repo={NS}/copy").status == 403
+
+
+def test_round2c_own_images_can_be_retagged_and_deleted() -> None:
+    assert decide("DELETE", f"/images/{NS}/app:1") == Decision()
+    assert decide("DELETE", f"/images/sha256:{MY_IMAGE}") == Decision()
+    tag = decide("POST", f"/images/{NS}/app:1/tag", query=f"repo={NS}/app&tag=2")
+    assert tag.path == f"/images/sha256:{MY_IMAGE}/tag"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "query", "body"),
+    [
+        ("GET", "/containers/json", "all=1&evil=1", None),
+        ("POST", "/containers/mine/stop", "t=1&signal=KILL&x=1", None),
+        ("POST", "/images/create", "fromImage=node&tag=22&x=1", None),
+        ("POST", "/containers/create", "", {"Image": "x", "Unknown": 1}),
+        ("POST", "/containers/create", "", {"Image": "x", "HostConfig": {"Unknown": 1}}),
+        (
+            "POST",
+            "/containers/create",
+            "",
+            {"Image": "x", "HostConfig": {"Annotations": {"a": "b"}}},
+        ),
+        ("POST", "/containers/mine/exec", "", {"Cmd": ["sh"], "Unknown": 1}),
+        ("POST", f"/exec/{EXEC_MINE}/start", "", {"Detach": False, "Unknown": 1}),
+        ("POST", "/networks/create", "", {"Name": "n", "Unknown": 1}),
+        ("POST", "/volumes/create", "", {"Name": "v", "Unknown": 1}),
+        ("POST", "/networks/mynet/connect", "", {"Container": "mine", "Unknown": 1}),
+        (
+            "POST",
+            "/containers/create",
+            "",
+            {"Image": "x", "HostConfig": {"Mounts": [{"Type": "tmpfs", "Target": "/t", "X": 1}]}},
+        ),
+    ],
+)
+def test_round2_unknown_query_keys_and_body_fields_are_refused(
+    method: str, path: str, query: str, body: Any
+) -> None:
+    assert refused(method, path, body, query).status == 403
+
+
+def test_round2_cli_zero_values_pass() -> None:
+    body = create({"Privileged": False, "Devices": [], "DeviceRequests": None, "CgroupParent": ""})
+    assert "HostConfig" in body

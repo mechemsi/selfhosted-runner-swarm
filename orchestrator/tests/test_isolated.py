@@ -236,9 +236,22 @@ def test_proxied_runner_does_not_start_without_the_proxy(
     launch.assert_not_called()
 
 
-@pytest.mark.parametrize("settings", [{"isolated": True}, {"docker_proxy": "yes"}])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"isolated": True},
+        {"docker_proxy": "yes"},
+        {"runner_image": "gh-runner:2.338.2"},
+        {"runner_image": "rorch-runner-local"},
+    ],
+)
 def test_rejects_invalid_docker_proxy_config(proxied: PoolConfig, settings: dict[str, Any]) -> None:
     assert validation_errors([replace(proxied, **settings)])
+
+
+def test_proxied_pools_accept_registry_and_digest_images(proxied: PoolConfig) -> None:
+    for image in ("ghcr.io/mechemsi/rorch-runner:{version}", "x@sha256:" + "a" * 64):
+        assert not validation_errors([replace(proxied, runner_image=image)])
 
 
 def test_loads_docker_proxy_from_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

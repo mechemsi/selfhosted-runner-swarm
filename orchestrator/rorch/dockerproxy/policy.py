@@ -24,7 +24,6 @@ runner container itself has (tool cache, pool caches) stay as they are.
 """
 
 import json
-import os
 import posixpath
 import re
 from collections.abc import Awaitable, Callable
@@ -32,6 +31,10 @@ from dataclasses import dataclass, field
 from ipaddress import ip_network
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode
+
+from rorch.dockerproxy import schema
+from rorch.dockerproxy.errors import RefusedError
+from rorch.dockerproxy.images import in_namespace, namespace, public_registry
 
 OWNER_LABEL = "rorch.owner"
 RUNNER_DIR = "/home/runner/actions-runner"
@@ -100,52 +103,7 @@ CONTAINER_SUBPATHS = frozenset(
     }
 )
 VERSION_PREFIX = re.compile(r"^/v\d+\.\d+(?=/)")
-# Image names a job may not create, retag, import or delete: what rorch itself runs.
-# Runners also start by digest (docker_client), so a lookalike tag would not be used.
-PROTECTED_IMAGE_PREFIXES = tuple(
-    p.strip()
-    for p in os.environ.get(
-        "RORCH_PROXY_PROTECTED_IMAGES", "ghcr.io/mechemsi/rorch-,rorch-,gh-runner"
-    ).split(",")
-    if p.strip()
-)
-# Query keys a build may carry (deny by default). No remote (the daemon would fetch a
-# URL from the host's network), no isolation or cgroupparent; networkmode is checked.
-BUILD_QUERY_KEYS = frozenset(
-    {
-        "t",
-        "dockerfile",
-        "q",
-        "nocache",
-        "cachefrom",
-        "pull",
-        "rm",
-        "forcerm",
-        "memory",
-        "memswap",
-        "cpushares",
-        "cpusetcpus",
-        "cpuperiod",
-        "cpuquota",
-        "buildargs",
-        "shmsize",
-        "squash",
-        "labels",
-        "networkmode",
-        "platform",
-        "target",
-        "outputs",
-        "version",
-        "session",
-        "buildid",
-        "extrahosts",
-        "ulimits",
-    }
-)
 BUILD_NETWORK_MODES = frozenset({"", "default", "bridge", "none"})
-IMAGE_CREATE_KEYS = frozenset(
-    {"fromImage", "fromSrc", "repo", "tag", "message", "changes", "platform"}
-)
 # What `docker info` keeps: the daemon's shape, nothing about other jobs' objects.
 INFO_FIELDS = (
     "ID",
@@ -174,15 +132,6 @@ INFO_FIELDS = (
 )
 
 
-class RefusedError(Exception):
-    """A call the proxy will not forward; status and message go back to the client."""
-
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.message = message
-
-
 @dataclass(frozen=True)
 class Runner:
     """The caller of one proxy socket, and what it may mount."""
@@ -194,7 +143,12 @@ class Runner:
     host_binds: frozenset[str] = frozenset()
 
 
+KEEP_LABEL = "rorch.keep"
+
+
 class Lookup(Protocol):
+    async def image(self, ref: str) -> dict[str, Any] | None: ...
+
     async def inspect(self, kind: str, ref: str) -> dict[str, Any] | None: ...
 
     async def create_volume(self, name: str, labels: dict[str, str]) -> bool: ...
@@ -233,6 +187,9 @@ class Route:
     pattern: re.Pattern[str]
     handler: Handler
     needs_body: BodyRule
+    # Key into schema.QUERY: the query keys this call may carry. Container calls
+    # check theirs per sub-call (schema.CONTAINER_QUERY).
+    query: str = "none"
 
 
 def split_version(path: str) -> tuple[str, str]:
@@ -407,6 +364,8 @@ class Policy:
     async def decide(self, request: Request) -> Decision:
         """The forwarded form of `request`, or RefusedError."""
         route, match = self.route(request.method, request.path)
+        if route.query != "container":
+            _check_query(request, schema.QUERY[route.query], request.path)
         return await route.handler(self, request, match)
 
     # ── ownership ──────────────────────────────────────────────────────────
@@ -455,6 +414,7 @@ class Policy:
     async def check_host_config(self, host: dict[str, Any]) -> None:
         if host.get("Privileged"):
             raise _refuse("privileged")
+        schema.only(host, schema.HOST_CONFIG, "HostConfig")
         _caps(host.get("CapAdd"))
         for key in ("NetworkMode", "PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):
             await self.check_mode(key, host.get(key))
@@ -508,6 +468,13 @@ class Policy:
             host["Mounts"] = mounts
 
     async def mount(self, mount: dict[str, Any]) -> dict[str, Any]:
+        schema.only(mount, schema.MOUNT, "mount")
+        schema.only(_dict(mount.get("BindOptions"), "BindOptions"), schema.BIND_OPTIONS, "mount")
+        schema.only(
+            _dict(mount.get("VolumeOptions"), "VolumeOptions"), schema.VOLUME_OPTIONS, "mount"
+        )
+        schema.only(_dict(mount.get("ImageOptions"), "ImageOptions"), schema.IMAGE_OPTIONS, "mount")
+        schema.only(_dict(mount.get("TmpfsOptions"), "TmpfsOptions"), schema.TMPFS_OPTIONS, "mount")
         kind = mount.get("Type")
         if kind == "bind":
             _check_propagation(_dict(mount.get("BindOptions"), "BindOptions").get("Propagation"))
@@ -523,7 +490,10 @@ class Policy:
             if mount.get("Source"):
                 await self.owned_volume(str(mount["Source"]), create=True)
             return mount
-        if kind in ("tmpfs", "image"):
+        if kind == "image":
+            await self.readable_image(str(mount.get("Source", "")))
+            return mount
+        if kind == "tmpfs":
             return mount
         raise _refuse(f"mount type {kind}")
 
@@ -561,8 +531,39 @@ class Policy:
 
     async def check_networking(self, body: dict[str, Any]) -> None:
         networking = _dict(body.get("NetworkingConfig"), "NetworkingConfig")
-        for ref in _dict(networking.get("EndpointsConfig"), "EndpointsConfig"):
+        schema.only(networking, schema.NETWORKING_CONFIG, "NetworkingConfig")
+        for ref, endpoint in _dict(networking.get("EndpointsConfig"), "EndpointsConfig").items():
+            schema.only(_dict(endpoint, "endpoint"), schema.ENDPOINT, "endpoint")
+            if _dict(endpoint, "endpoint").get("DriverOpts"):
+                raise _refuse("endpoint driver options")
             await self.owned_network(ref)
+
+    # ── images ─────────────────────────────────────────────────────────────
+
+    def writable_name(self, reference: str, what: str) -> None:
+        """Refuse writing `reference` unless it is in this runner's namespace."""
+        if not in_namespace(reference, self.runner.name):
+            raise _refuse(f"{what} {reference!r} (write only {namespace(self.runner.name)}...)")
+
+    async def writable_image(self, ref: str, what: str) -> dict[str, Any]:
+        """An existing image this runner may delete or retag: every name of it is its own."""
+        info = await self.lookup.image(ref)
+        if info is None:
+            raise RefusedError(404, f"rorch docker proxy: no such image {ref}")
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        if KEEP_LABEL in labels:
+            raise _refuse(f"{what} an image rorch keeps")
+        names = [*(info.get("RepoTags") or []), *(info.get("RepoDigests") or [])]
+        if not names:
+            raise _refuse(f"{what} an image with no name of this job")
+        for name in names:
+            self.writable_name(str(name), what)
+        return info
+
+    async def readable_image(self, ref: str) -> None:
+        if not ref:
+            raise _refuse("an image mount without a source")
+        # Reading any image is fine: image mounts are read-only.
 
 
 # ── handlers ───────────────────────────────────────────────────────────────
@@ -578,6 +579,7 @@ async def _owner_filtered(policy: Policy, request: Request, match: re.Match[str]
 
 async def _create_container(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
     body = _json_object(request.body)
+    schema.only(body, schema.CONTAINER_CONFIG, "container")
     host = _dict(body.get("HostConfig"), "HostConfig")
     await policy.check_host_config(host)
     await policy.check_networking(body)
@@ -590,18 +592,21 @@ async def _container_call(policy: Policy, request: Request, match: re.Match[str]
     ref, sub = match.group("ref"), match.group("sub") or ""
     if sub and sub not in CONTAINER_SUBPATHS:
         raise _refuse(f"{request.method} /containers/{{id}}/{sub}")
+    _check_query(request, schema.CONTAINER_QUERY.get(sub, frozenset()), request.path)
     if request.method == "DELETE" and sub:
         raise _refuse(f"DELETE /containers/{{id}}/{sub}")
     info = await policy.owned("containers", ref)
     body = request.body
     if sub == "exec":
         exec_body = _json_object(body)
+        schema.only(exec_body, schema.EXEC_CREATE, "exec")
         if exec_body.get("Privileged"):
             raise _refuse("privileged exec")
     elif sub == "start" and _json_object(body):
         raise _refuse("a start request with a body")
     elif sub == "update":
         update = _json_object(body)
+        schema.only(update, schema.UPDATE_CONFIG, "update")
         for key in ("Devices", "DeviceCgroupRules", "DeviceRequests", "CgroupParent"):
             if update.get(key):
                 raise _refuse(f"update of {key}")
@@ -615,59 +620,101 @@ async def _commit(policy: Policy, request: Request, match: re.Match[str]) -> Dec
     if len(refs) != 1:
         raise _refuse("commit without exactly one container")
     info = await policy.owned("containers", refs[0])
+    values = dict(query)
+    if values.get("repo"):
+        policy.writable_name(_join_tag(values["repo"], values.get("tag", "")), "commit as")
     rest = [(k, v) for k, v in query if k != "container"] + [("container", info["Id"])]
     return Decision(query=urlencode(rest))
 
 
 async def _exec_call(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    if match.group("sub") == "start":
+        schema.only(_json_object(request.body), schema.EXEC_START, "exec start")
+    elif request.body:
+        raise _refuse(f"a body on exec {match.group('sub')}")
     await policy.owned_exec(match.group("id"))
     return Decision()
 
 
-def _protected(image: str) -> bool:
-    name = image.removeprefix("docker.io/").removeprefix("library/")
-    return any(name.startswith(prefix) for prefix in PROTECTED_IMAGE_PREFIXES)
-
-
-def _query(request: Request, allowed: frozenset[str], what: str) -> list[tuple[str, str]]:
-    pairs = parse_qsl(request.query, keep_blank_values=True)
-    for key, _ in pairs:
+def _check_query(request: Request, allowed: frozenset[str], what: str) -> None:
+    for key, _ in parse_qsl(request.query, keep_blank_values=True):
         if key not in allowed:
-            raise _refuse(f"{what} option {key}")
-    return pairs
+            raise _refuse(f"query option {key} on {what}")
+
+
+def _join_tag(repo: str, tag: str) -> str:
+    return f"{repo}:{tag}" if tag else repo
+
+
+def _outputs(policy: Policy, raw: str) -> None:
+    """Only the default exporter, naming images (if at all) inside the runner's namespace."""
+    try:
+        outputs = json.loads(raw) if raw else []
+    except ValueError as exc:
+        raise RefusedError(400, "rorch docker proxy: unreadable build outputs") from exc
+    for output in _list(outputs, "outputs"):
+        entry = _dict(output, "output")
+        if set(entry) - {"Type", "Attrs"} or entry.get("Type") not in ("moby", "image", ""):
+            raise _refuse(f"build output {entry.get('Type')}")
+        attrs = _dict(entry.get("Attrs"), "output attributes")
+        if set(attrs) - {"name"}:
+            raise _refuse("build output attributes other than name")
+        for name in str(attrs.get("name", "")).split(","):
+            if name:
+                policy.writable_name(name, "build output")
 
 
 async def _build(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
-    for key, value in _query(request, BUILD_QUERY_KEYS, "build"):
+    for key, value in parse_qsl(request.query, keep_blank_values=True):
         if key == "networkmode" and value not in BUILD_NETWORK_MODES:
             raise _refuse(f"build networkmode {value}")
         if key == "version" and value != "2":
             raise _refuse("the legacy builder (version 1)")
-        if key == "t" and _protected(value):
-            raise _refuse(f"build tag {value}")
+        if key == "t":
+            policy.writable_name(value, "build tag")
+        if key == "outputs":
+            _outputs(policy, value)
     return Decision()
 
 
 async def _image_create(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
-    pairs = _query(request, IMAGE_CREATE_KEYS, "image create")
-    values = dict(pairs)
-    if "fromSrc" in values and values["fromSrc"] != "-":
-        raise _refuse("image import from a URL")
-    if "fromSrc" in values and _protected(values.get("repo", "")):
-        raise _refuse(f"image import as {values.get('repo')}")
+    values = dict(parse_qsl(request.query, keep_blank_values=True))
+    if "fromSrc" in values:
+        if values["fromSrc"] != "-":
+            raise _refuse("image import from a URL")
+        policy.writable_name(_join_tag(values.get("repo", ""), values.get("tag", "")), "import as")
+    elif not values.get("fromImage"):
+        raise _refuse("image create without fromImage or fromSrc")
+    elif not public_registry(_join_tag(values["fromImage"], values.get("tag", ""))):
+        raise _refuse(f"pulling {values['fromImage']} from a non-public registry")
+    return Decision()
+
+
+async def _push(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    if not public_registry(match.group("name")):
+        raise _refuse(f"pushing {match.group('name')} to a non-public registry")
+    return Decision()
+
+
+async def _auth(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    body = _json_object(request.body)
+    schema.only(body, schema.AUTH, "auth")
+    server = str(body.get("serveraddress") or "docker.io")
+    host = server.split("://", 1)[-1].split("/", 1)[0]
+    if not public_registry(f"{host}/x" if "." in host or ":" in host else "x"):
+        raise _refuse(f"registry login to {host}")
     return Decision()
 
 
 async def _image_tag(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
-    repo = dict(parse_qsl(request.query, keep_blank_values=True)).get("repo", "")
-    if _protected(repo) or _protected(match.group("name")):
-        raise _refuse(f"retagging {match.group('name')} as {repo}")
-    return Decision()
+    values = dict(parse_qsl(request.query, keep_blank_values=True))
+    policy.writable_name(_join_tag(values.get("repo", ""), values.get("tag", "")), "tag as")
+    info = await policy.writable_image(match.group("name"), "retagging")
+    return Decision(path=f"/images/{info['Id']}/tag")
 
 
 async def _image_delete(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
-    if _protected(match.group("name")):
-        raise _refuse(f"deleting {match.group('name')}")
+    await policy.writable_image(match.group("name"), "deleting")
     return Decision()
 
 
@@ -692,6 +739,7 @@ async def _info(policy: Policy, request: Request, match: re.Match[str]) -> Decis
 
 async def _create_network(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
     body = _json_object(request.body)
+    schema.only(body, schema.NETWORK_CREATE, "network")
     if body.get("Driver") not in (None, "", "bridge"):
         raise _refuse(f"network driver {body.get('Driver')}")
     if body.get("ConfigFrom") or body.get("ConfigOnly") or body.get("Ingress"):
@@ -710,7 +758,13 @@ async def _network_call(policy: Policy, request: Request, match: re.Match[str]) 
     ref, sub = match.group("ref"), match.group("sub")
     info = await policy.owned("networks", ref)
     if sub:
-        container = _json_object(request.body).get("Container")
+        connect = _json_object(request.body)
+        schema.only(connect, schema.NETWORK_CONNECT, "network connect")
+        endpoint = _dict(connect.get("EndpointConfig"), "EndpointConfig")
+        schema.only(endpoint, schema.ENDPOINT, "endpoint")
+        if endpoint.get("DriverOpts"):
+            raise _refuse("endpoint driver options")
+        container = connect.get("Container")
         await policy.owned("containers", str(container or ""))
         return Decision(path=f"/networks/{info['Id']}/{sub}")
     return Decision(path=f"/networks/{info['Id']}")
@@ -718,6 +772,7 @@ async def _network_call(policy: Policy, request: Request, match: re.Match[str]) 
 
 async def _create_volume(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
     body = _json_object(request.body)
+    schema.only(body, schema.VOLUME_CREATE, "volume")
     if body.get("Driver") not in (None, "", "local"):
         raise _refuse(f"volume driver {body.get('Driver')}")
     if body.get("ClusterVolumeSpec"):
@@ -752,54 +807,65 @@ def _container_body(match: re.Match[str]) -> bool:
     return match.group("sub") in ("exec", "start", "update")
 
 
-def _route(methods: str, pattern: str, handler: Handler, needs_body: BodyRule = _never) -> Route:
-    return Route(frozenset(methods.split()), re.compile(pattern), handler, needs_body)
+def _route(
+    methods: str, pattern: str, handler: Handler, needs_body: BodyRule = _never, query: str = "none"
+) -> Route:
+    return Route(frozenset(methods.split()), re.compile(pattern), handler, needs_body, query)
 
 
 ROUTES: tuple[Route, ...] = (
     _route("GET HEAD", r"/_ping", _pass),
     _route("GET", r"/version", _pass),
     _route("GET", r"/info", _info),
-    _route("GET", r"/events", _owner_filtered),
-    _route("POST", r"/auth", _pass),
+    _route("GET", r"/events", _owner_filtered, query="events"),
+    _route("POST", r"/auth", _auth, _always),
     # containers
-    _route("GET", r"/containers/json", _owner_filtered),
-    _route("POST", r"/containers/create", _create_container, needs_body=_always),
-    _route("POST", r"/containers/prune", _owner_filtered),
+    _route("GET", r"/containers/json", _owner_filtered, query="containers/json"),
+    _route("POST", r"/containers/create", _create_container, _always, "containers/create"),
+    _route("POST", r"/containers/prune", _owner_filtered, query="prune"),
     _route(
         "GET HEAD POST PUT DELETE",
         rf"/containers/(?P<ref>{NAME})(?:/(?P<sub>[a-z]+(?:/ws)?))?",
         _container_call,
-        needs_body=_container_body,
+        _container_body,
+        "container",
     ),
-    _route("POST", r"/commit", _commit),
-    _route("GET POST", r"/exec/(?P<id>[0-9a-f]{64})/(start|resize|json)", _exec_call),
-    # images and builds: a shared cache (README), but rorch's own names are off limits
-    _route("GET", r"/images/(json|search|get)", _pass),
-    _route("POST", r"/images/create", _image_create),
-    _route("POST", r"/images/prune", _image_prune),
-    _route("GET", rf"/images/{IMAGE}/(json|history|get)", _pass),
-    _route("POST", rf"/images/{IMAGE}/push", _pass),
-    _route("POST", rf"/images/(?P<name>{IMAGE})/tag", _image_tag),
-    _route("DELETE", rf"/images/(?P<name>{IMAGE})", _image_delete),
+    _route("POST", r"/commit", _commit, query="commit"),
+    _route(
+        "GET POST",
+        r"/exec/(?P<id>[0-9a-f]{64})/(?P<sub>start|resize|json)",
+        _exec_call,
+        _always,
+        "exec",
+    ),
+    # images: the store is shared for reading; writes only inside the runner's namespace
+    _route("GET", r"/images/json", _pass, query="images/json"),
+    _route("GET", r"/images/search", _pass, query="images/search"),
+    _route("GET", r"/images/get", _pass, query="images/get"),
+    _route("POST", r"/images/create", _image_create, query="images/create"),
+    _route("POST", r"/images/prune", _image_prune, query="prune"),
+    _route("GET", rf"/images/{IMAGE}/(json|history|get)", _pass, query="image/read"),
+    _route("POST", rf"/images/(?P<name>{IMAGE})/push", _push, query="image/push"),
+    _route("POST", rf"/images/(?P<name>{IMAGE})/tag", _image_tag, query="image/tag"),
+    _route("DELETE", rf"/images/(?P<name>{IMAGE})", _image_delete, query="image/delete"),
     _route("GET", rf"/distribution/{IMAGE}/json", _pass),
-    _route("POST", r"/build", _build),
-    _route("POST", r"/build/(prune|cancel)", _pass),
+    _route("POST", r"/build", _build, query="build"),
+    _route("POST", r"/build/prune", _pass, query="build/prune"),
+    _route("POST", r"/build/cancel", _pass, query="build/cancel"),
     _route("POST", r"/(session|grpc)", _pass),
     # networks
-    _route("GET", r"/networks", _owner_filtered),
-    _route("POST", r"/networks/create", _create_network, needs_body=_always),
-    _route("POST", r"/networks/prune", _owner_filtered),
-    _route("GET DELETE", rf"/networks/(?P<ref>{NAME})(?P<sub>)", _network_call),
+    _route("GET", r"/networks", _owner_filtered, query="prune"),
+    _route("POST", r"/networks/create", _create_network, _always),
+    _route("POST", r"/networks/prune", _owner_filtered, query="prune"),
+    _route("GET", rf"/networks/(?P<ref>{NAME})(?P<sub>)", _network_call, query="networks/inspect"),
+    _route("DELETE", rf"/networks/(?P<ref>{NAME})(?P<sub>)", _network_call),
     _route(
-        "POST",
-        rf"/networks/(?P<ref>{NAME})/(?P<sub>connect|disconnect)",
-        _network_call,
-        needs_body=_always,
+        "POST", rf"/networks/(?P<ref>{NAME})/(?P<sub>connect|disconnect)", _network_call, _always
     ),
     # volumes
-    _route("GET", r"/volumes", _owner_filtered),
-    _route("POST", r"/volumes/create", _create_volume, needs_body=_always),
-    _route("POST", r"/volumes/prune", _owner_filtered),
-    _route("GET DELETE", rf"/volumes/(?P<name>{NAME})", _volume_call),
+    _route("GET", r"/volumes", _owner_filtered, query="prune"),
+    _route("POST", r"/volumes/create", _create_volume, _always),
+    _route("POST", r"/volumes/prune", _owner_filtered, query="prune"),
+    _route("GET", rf"/volumes/(?P<name>{NAME})", _volume_call),
+    _route("DELETE", rf"/volumes/(?P<name>{NAME})", _volume_call, query="volumes/delete"),
 )

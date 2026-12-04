@@ -13,6 +13,7 @@ import yaml
 
 from rorch.federation import FederationConfig
 from rorch.federation import parse_config as parse_federation
+from rorch.registry import split_reference
 
 log = logging.getLogger(__name__)
 
@@ -517,6 +518,11 @@ def _docker_proxy_errors(pool: PoolConfig) -> list[str]:
         return [f"{prefix} docker_proxy must be true or false"]
     if pool.isolated or pool.is_main_trusted:
         return [f"{prefix} docker_proxy is for pools with Docker; this pool has none"]
+    # Jobs on these pools can write the shared image store (in their own namespace),
+    # so the runner starts by registry digest, never by a bare local tag.
+    image = pool.runner_image.replace("{version}", "0")
+    if "@sha256:" not in image and split_reference(image) is None:
+        return [f"{prefix} docker_proxy needs a registry runner_image (host/name:tag or @sha256)"]
     return []
 
 

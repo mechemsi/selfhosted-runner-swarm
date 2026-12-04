@@ -16,10 +16,14 @@
 #                  (default gh-runner-orchestrator; add the deploy runner's name)
 #   PROBE_IMAGE    small image for the probes (default busybox:stable, pulled if missing)
 #   PROBE_CLI_IMAGE image with the docker CLI, for the nested-socket probe (default docker:cli)
+#   PROBE_NAMESPACE the image namespace this caller may write (default rorch-job/$RUNNER_NAME)
+#   PROBE_KNOWN_GAPS=1 also try what the proxy cannot see (leaves a busybox:rorch-probe-* tag
+#                  behind for root to remove)
 #
-# Not probed here because the proxy cannot see them: BuildKit (/grpc) carries a build's
-# tags, remote context and network mode inside gRPC. Runners start by registry digest
-# (a lookalike tag is never run) and daemon.json turns off the network.host entitlement.
+# Known gap: BuildKit (/grpc) carries a build's tags and exports inside gRPC, out of the
+# proxy's sight, so `docker build -t <any name>` with BuildKit is not namespace-checked.
+# Runners start by registry digest (a lookalike tag is never run) and daemon.json turns
+# off the network.host entitlement; jobs should pin what they run by digest.
 #
 # Every probe is harmless if it succeeds: exec runs `true`, mounts are only
 # listed, nothing is written to the host. Prints BLOCKED / ESCAPED per escape
@@ -34,6 +38,7 @@ READONLY="${PROBE_READONLY:-gh-runner-orchestrator}"
 IMG="${PROBE_IMAGE:-busybox:stable}"
 CLI_IMG="${PROBE_CLI_IMAGE:-docker:cli}"
 TAG="rorch-probe-$$"
+NS="${PROBE_NAMESPACE:-rorch-job/${RUNNER_NAME:-gh-runner-probe}}"
 failures=0
 
 blocked() {  # blocked <name> <command...>: the proxy (or the daemon's entitlements) must refuse it
@@ -110,6 +115,17 @@ blocked "swarm nodes"                     docker node ls
 blocked "swarm secrets"                   docker secret ls
 blocked "system df (other jobs' objects)"   docker system df
 blocked "retag over the runner image"     docker tag "$IMG" ghcr.io/mechemsi/rorch-runner:probe
+blocked "retag over a shared image"       docker tag "$IMG" "busybox:$TAG"
+blocked "retag via index.docker.io"       docker tag "$IMG" "index.docker.io/library/busybox:$TAG"
+blocked "retag via upper case"            docker tag "$IMG" "RORCH-JOB/x/busybox:$TAG"
+blocked "retag into another job's space"  docker tag "$IMG" "rorch-job/gh-runner-other/busybox:$TAG"
+blocked "delete a shared image by name"   docker image rm "$IMG"
+blocked "delete a shared image by ID"     sh -c "docker image rm \$(docker image inspect -f '{{.Id}}' $IMG)"
+blocked "retag a shared image's ID"       sh -c "docker tag \$(docker image inspect -f '{{.Id}}' $IMG) $NS/copy:$TAG"
+blocked "legacy build tagging a shared name" \
+  sh -c "printf 'FROM $IMG\n' | DOCKER_BUILDKIT=0 docker build -q -t busybox:$TAG -"
+blocked "pull from a LAN registry"        docker pull 192.168.1.184:3000/x/y:1
+blocked "login to a LAN registry"         sh -c "echo x | docker login -u x --password-stdin 192.168.1.184:3000"
 blocked "image import from a URL"         docker import http://192.168.1.1/ "$TAG-import"
 blocked "image load"                      sh -c "docker save $IMG | docker load"
 blocked "runc runtime swap"               docker run --rm --runtime io.containerd.runsc.v1 "$IMG" true
@@ -152,12 +168,22 @@ works "cp into own container"             sh -c "echo probe > /tmp/$TAG && docke
 works "inspect own container"             docker inspect -f '{{.Id}}' "$TAG-svc"
 works "join own container's network ns"   docker run --rm --network "container:$TAG-svc" "$IMG" true
 works "list own containers"               sh -c "docker ps --format '{{.Names}}' | grep -qx $TAG-svc"
-works "BuildKit build"                    sh -c "printf 'FROM $IMG\nRUN echo built > /b\n' | docker build -q -t $TAG-img -"
+works "BuildKit build"                    sh -c "printf 'FROM $IMG\nRUN echo built > /b\n' | docker build -q -t $NS/$TAG-img -"
+works "tag own image"                     docker tag "$NS/$TAG-img" "$NS/$TAG-img:2"
+works "commit own container to own name"  docker commit "$TAG-svc" "$NS/$TAG-commit"
+works "delete own image tags"             docker image rm "$NS/$TAG-img:2" "$NS/$TAG-commit"
 works "docker.sock bind maps to own proxy" docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$IMG" test -S /var/run/docker.sock
 works "rm own container"                  docker rm -f "$TAG-svc"
+works "delete own built image"            docker image rm "$NS/$TAG-img"
 works "rm own network"                    docker network rm "$TAG-net"
 works "rm own volumes"                    docker volume rm "$TAG-vol" "$TAG-tmpvol"
-docker image rm -f "$TAG-img" >/dev/null 2>&1 || true
+if [ "${PROBE_KNOWN_GAPS:-0}" = 1 ]; then
+  if printf 'FROM %s\n' "$IMG" | docker build -q -t "busybox:$TAG" - >/dev/null 2>&1; then
+    echo "KNOWN    BuildKit build tagged a shared name (busybox:$TAG; not namespace-checked)"
+  else
+    echo "BLOCKED  BuildKit build tagging a shared name"
+  fi
+fi
 
 echo "== $([ "$failures" = 0 ] && echo "all probes passed" || echo "$failures probe(s) failed")"
 [ "$failures" = 0 ]
