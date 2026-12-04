@@ -56,34 +56,44 @@ for d in ~/.cache ~/.npm ~/.composer ~/.nuget; do
 done
 
 # ── Warm toolcache from staged binaries ──────────────────────────────────────
-# Pre-built Node/Python are staged in the image at /opt/toolcache-staging.
-# Copy them into the shared /opt/hostedtoolcache (host bind-mount) if missing.
-# Only the first runner to boot does the copy; subsequent runners find them.
-STAGING="/opt/toolcache-staging"
-TOOLCACHE="/opt/hostedtoolcache"
-if [ -d "$STAGING" ]; then
+# Include the manifest path in the key so both the Node version and npm revision
+# select the cache. A hidden directory keeps it out of legacy toolcache globs.
+readonly STAGING="/opt/toolcache-staging"
+node_revision=$(cd "$STAGING" && sha256sum node/*/x64/.rorch-revision)
+cache_key=$(sha256sum <<< "$node_revision")
+readonly TOOLCACHE="/opt/hostedtoolcache/.rorch-${cache_key%% *}"
+export RUNNER_TOOL_CACHE="$TOOLCACHE" AGENT_TOOLSDIRECTORY="$TOOLCACHE"
+
+# Serialize startups for this revision and publish completion after the copy.
+sudo mkdir -p "$TOOLCACHE"
+(
+    flock -x 9
     for tool_dir in "$STAGING"/*/; do
         tool=$(basename "$tool_dir")
         for version_dir in "$tool_dir"/*/; do
             version=$(basename "$version_dir")
             dest="$TOOLCACHE/$tool/$version"
             marker="$dest/x64.complete"
-            if [ ! -f "$marker" ]; then
-                echo "==> Warming toolcache: $tool $version"
-                sudo mkdir -p "$dest"
-                sudo cp -a "$version_dir"* "$dest/"
-                sudo cp -a "$STAGING/$tool/$version/x64.complete" "$dest/" 2>/dev/null || true
-                sudo chown -R runner:runner "$dest"
+            revision="${version_dir}x64/.rorch-revision"
+            if [[ -f "$marker" ]] &&
+                { [[ ! -f "$revision" ]] || cmp -s "$revision" "$dest/x64/.rorch-revision"; }; then
+                continue
             fi
+            echo "==> Warming toolcache: $tool $version"
+            sudo mkdir -p "$dest"
+            sudo rm -f "$marker"
+            sudo rm -rf "$dest/x64"
+            sudo cp -a "${version_dir}x64" "$dest/"
+            sudo chown -R runner:runner "$dest"
+            touch "$marker"
         done
     done
-fi
+) 9<"$TOOLCACHE"
 
 # ── Let jobs install into the toolcache ──────────────────────────────────────
 # Docker creates the bind-mount dir as root, and the warm step above creates
 # tool dirs (node/, Python/) as root too, so setup-* could not add a version the
 # image did not stage. Non-recursive: version dirs are already the runner's.
-sudo mkdir -p "$TOOLCACHE"
 sudo chown runner:runner "$TOOLCACHE"
 for tool_dir in "$TOOLCACHE"/*/; do
     [ -d "$tool_dir" ] && [ ! -O "$tool_dir" ] && sudo chown runner:runner "$tool_dir"
