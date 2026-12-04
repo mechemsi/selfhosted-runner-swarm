@@ -102,6 +102,12 @@ class PoolConfig:
     # isolated pools only (validation_errors), since any job with the host socket
     # could read another container's environment. config.yml only.
     isolated: bool = False
+    # The runner gets its own filtered Docker socket (rorch.dockerproxy) instead of the
+    # host's: no privileged containers, host namespaces, devices or host bind mounts, and
+    # no exec, inspect, logs or removal of containers it did not create. Its GitHub
+    # registration is a one-job JIT config made by the orchestrator, so no PAT enters
+    # the runner either. Needs the rorch-docker-proxy service. config.yml only.
+    docker_proxy: bool = False
     main_workflow: str = ""
     main_runner_group_id: int = 0
     main_actions_policy_id: int = 0
@@ -374,6 +380,7 @@ def _load_from_yaml(path: str) -> list[PoolConfig]:
                 exclude_repos=_as_csv(p.get("exclude_repos", defaults.get("exclude_repos", ""))),
                 job_started_hook=str(p.get("job_started_hook", "")).strip(),
                 isolated=p.get("isolated", False),
+                docker_proxy=p.get("docker_proxy", defaults.get("docker_proxy", False)),
                 provider=provider,
                 base_url=str(p.get("base_url", "")).strip().rstrip("/"),
                 main_workflow=p.get("main_workflow", ""),
@@ -469,6 +476,7 @@ def validation_errors(pools: list[PoolConfig]) -> list[str]:
             errors.append(f"Pool '{p.name}': job_started_hook must be an absolute host path")
         errors.extend(_main_trusted_errors(p))
         errors.extend(_isolated_errors(p))
+        errors.extend(_docker_proxy_errors(p))
     return errors
 
 
@@ -499,6 +507,17 @@ def _isolated_errors(pool: PoolConfig) -> list[str]:
     if pool.network_mode != "bridge":
         errors.append(f"{prefix} isolated pools require network_mode: bridge")
     return errors
+
+
+def _docker_proxy_errors(pool: PoolConfig) -> list[str]:
+    if pool.docker_proxy is False:
+        return []
+    prefix = f"Pool '{pool.name}':"
+    if pool.docker_proxy is not True:
+        return [f"{prefix} docker_proxy must be true or false"]
+    if pool.isolated or pool.is_main_trusted:
+        return [f"{prefix} docker_proxy is for pools with Docker; this pool has none"]
+    return []
 
 
 def _main_trusted_errors(pool: PoolConfig) -> list[str]:

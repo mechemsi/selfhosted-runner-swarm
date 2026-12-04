@@ -619,6 +619,45 @@ registration, Actions: read for the queue).
 
 A job that needs Docker (building images) does not belong on an isolated pool.
 
+### Docker proxy pools: Docker for jobs, without the host socket
+
+`docker_proxy: true` (per pool, or under `defaults:`) keeps Docker in the job, at host speed,
+but takes the raw `/var/run/docker.sock` away. The `rorch-docker-proxy` service
+(`orchestrator/rorch/dockerproxy`, started by `docker compose up` with the orchestrator) opens
+one socket per runner in `/run/rorch-docker/<runner>/`; the runner sees it as
+`/var/run/docker.sock` and `DOCKER_HOST`. The socket a call arrives on names the runner, and:
+
+- everything the runner creates (containers, networks, volumes) gets the label
+  `rorch.owner=<runner>`; exec, attach, inspect, logs, cp, export, commit, kill, stop, rm,
+  connect and volume mounts are refused on objects without that runner's label, so a job cannot
+  reach the orchestrator, another job or a deploy runner on the same host;
+- refused outright: privileged, capabilities beyond Docker's default set, host network, PID,
+  IPC, UTS, user or cgroup namespace, devices and GPUs, `seccomp`/`apparmor`/`systempaths`
+  unconfined, other runtimes, cgroup parents, volume drivers and bind-type volume options,
+  non-bridge networks or subnets inside 192.168.0.0/16, plugins, swarm, and every endpoint not
+  in the allow list (`policy.py`);
+- bind mounts only of what the GitHub runner itself mounts into `container:` jobs and Docker
+  actions: `/var/run/docker.sock` becomes the runner's own proxy socket, the work dir a subpath
+  of the runner's work volume (`rorch-work-<runner>`, tmpfs if `work_tmpfs_size` is set; Docker
+  resolves volume subpaths without following symlinks out of it), `externals` a read-only image
+  mount of the runner image, and the exact host dirs the runner container has (toolcache, pool
+  caches). Any other host path is refused;
+- lists, prunes and events are filtered to the runner's own objects; images, builds (BuildKit
+  through `/grpc` and `/session`), pulls and pushes pass.
+
+The runner registers with a one-job JIT config made by the orchestrator, as on isolated pools,
+so no PAT enters it. A Gitea pool keeps its registration token (gitea-runner has no JIT mode).
+When a runner container is gone, the proxy closes its socket and removes what still carries its
+label. Without the proxy running, a docker_proxy pool starts no runners (`docker proxy not
+running` in the event log); set `docker_proxy: false` to go back to the host socket.
+
+What it does not cover: the image store and the toolcache and pool caches are still shared,
+so a job can retag an image or plant a file another job later uses; `docker buildx create
+--driver docker-container` (setup-buildx-action's default) needs a privileged container and is
+refused, use `driver: docker`; and `RUN --network=host` in a build is governed by the daemon,
+not the proxy: set `"builder": {"entitlements": {"network-host": false}}` in daemon.json.
+`scripts/docker-escape-probes.sh` tries each escape through a proxy socket.
+
 ### Main-only runner pools
 
 Use a dedicated Docker host or VM for main-only pools. RORCH rejects mixing these
@@ -721,12 +760,13 @@ age-based removals.
 
 ```
 rorch/
-├── docker-compose.yml       # Orchestrator service definition
+├── docker-compose.yml       # Orchestrator, docker proxy, dashboard, MariaDB
 ├── .env.example             # Environment template
 ├── example.config.yml       # Pool config with examples
+├── scripts/docker-escape-probes.sh  # tries every escape through a docker proxy socket
 ├── orchestrator/
 │   ├── Dockerfile           # Orchestrator image (python:3.15-slim)
-│   └── orchestrator.py      # Main application (~500 lines)
+│   └── rorch/               # Python package; dockerproxy/ = the per-runner Docker socket filter
 └── runner-image/
     ├── Dockerfile           # Runner image (ubuntu:26.04 LTS + actions-runner + PHP)
     ├── install-php.sh       # Bakes PHP for setup-php (see "PHP in the runner image")

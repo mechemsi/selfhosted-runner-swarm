@@ -83,6 +83,14 @@ JOB_STARTED_HOOK_PATH = "/opt/rorch/job-started-hook.sh"
 TOOL_CACHE_DIR = "/opt/hostedtoolcache"
 TOOL_CACHE_ENV = ("RUNNER_TOOL_CACHE", "AGENT_TOOLSDIRECTORY")
 
+# docker_proxy pools: the orchestrator makes PROXY_DIR/<runner>/ and the
+# rorch-docker-proxy service opens docker.sock in it, serving that runner only.
+# The same path on the host, in the orchestrator and in the proxy container.
+PROXY_DIR = "/run/rorch-docker"
+PROXY_SOCKET_WAIT = 15
+PROXY_DIR_IN_RUNNER = "/run/rorch-docker"
+OWNER_LABEL = "rorch.owner"
+
 # The runner puts a job's `services:` (and container-job) containers on a
 # per-job network with this prefix. Nothing else on the host uses it.
 RUNNER_JOB_NETWORK_PREFIX = "github_network_"
@@ -824,11 +832,17 @@ class DockerClient:
                 self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no isolated JIT config")
                 return False
             args.extend(["-e", f"RORCH_JIT_CONFIG={config}", "-e", "RORCH_NO_DOCKER=1"])
+        elif pool.docker_proxy:
+            proxied = self._proxied_runner_args(pool, name)
+            if proxied is None:
+                return False
+            args.extend(proxied)
         else:
             args.extend(self._shared_mounts(pool))
 
         # exec: jobs run binaries out of the workspace (node_modules/.bin, vendor/bin).
-        if pool.work_tmpfs_enabled:
+        # A proxied runner has its work dir on a volume instead (_proxied_runner_args).
+        if pool.work_tmpfs_enabled and not pool.docker_proxy:
             args.extend(
                 [
                     "--tmpfs",
@@ -856,7 +870,7 @@ class DockerClient:
                     f"GITEA_RUNNER_REGISTRATION_TOKEN={token}",
                 ]
             )
-        elif not pool.is_main_trusted and not pool.isolated:
+        elif not pool.is_main_trusted and not pool.isolated and not pool.docker_proxy:
             args.extend(["-e", f"GITHUB_PAT={pool.pat}"])
 
         args.extend(
@@ -903,14 +917,69 @@ class DockerClient:
         )
         return False
 
-    def _shared_mounts(self, pool: PoolConfig) -> list[str]:
-        cache_base = f"/opt/runner-cache/{pool.container_prefix}"
+    def _proxied_runner_args(self, pool: PoolConfig, name: str) -> list[str] | None:
+        """Mounts and registration for a runner that reaches Docker only through the proxy.
+
+        Its work dir is a volume the runner owns, so the proxy can hand subpaths of it to
+        `container:` jobs and Docker actions. GitHub runners register with a one-job JIT
+        config; a Gitea runner still gets its registration token (gitea-runner has no
+        JIT mode), which the proxy keeps other jobs from reading.
+        """
+        socket = self._proxy_socket(pool, name)
+        if socket is None:
+            return None
+        volume = f"rorch-work-{name}"
+        create = ["volume", "create", "--label", f"{OWNER_LABEL}={name}"]
+        if pool.work_tmpfs_enabled:
+            size = pool.effective_work_tmpfs_size
+            create += ["--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs"]
+            create += ["--opt", f"o=size={size},uid={RUNNER_UID},gid={RUNNER_GID}"]
+        _, code = self._capture([*create, volume])
+        if code != 0:
+            self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="work volume not created")
+            return None
         args = [
-            "-v",
-            f"{DOCKER_SOCKET}:{DOCKER_SOCKET}",
-            "-v",
-            f"{TOOL_CACHE_DIR}:{TOOL_CACHE_DIR}",
+            "--mount",
+            f"type=volume,src={volume},dst={RUNNER_WORK_DIR}",
+            "--mount",
+            f"type=bind,src={Path(socket).parent},dst={PROXY_DIR_IN_RUNNER},readonly",
+            "--mount",
+            f"type=bind,src={socket},dst={DOCKER_SOCKET}",
+            "-e",
+            f"DOCKER_HOST=unix://{PROXY_DIR_IN_RUNNER}/docker.sock",
+            *self._shared_mounts(pool, with_socket=False),
         ]
+        if pool.is_gitea:
+            return args
+        config = self._isolated_jit_config(pool, name) if self._isolated_jit_config else None
+        if not config:
+            self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no JIT config")
+            return None
+        return [*args, "-e", f"RORCH_JIT_CONFIG={config}"]
+
+    def _proxy_socket(self, pool: PoolConfig, name: str) -> str | None:
+        """Ask the proxy for this runner's socket and wait until it is open."""
+        directory = Path(PROXY_DIR) / name
+        socket = directory / "docker.sock"
+        try:
+            directory.mkdir(mode=0o755, parents=False, exist_ok=True)
+        except OSError as exc:
+            log.error("  ✗  No proxy directory for %s: %s", name, exc)
+            self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no docker proxy directory")
+            return None
+        deadline = time.monotonic() + PROXY_SOCKET_WAIT
+        while not socket.is_socket():
+            if time.monotonic() > deadline:
+                log.error("  ✗  Docker proxy opened no socket for %s", name)
+                self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="docker proxy not running")
+                return None
+            time.sleep(0.2)
+        return str(socket)
+
+    def _shared_mounts(self, pool: PoolConfig, *, with_socket: bool = True) -> list[str]:
+        cache_base = f"/opt/runner-cache/{pool.container_prefix}"
+        args = ["-v", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"] if with_socket else []
+        args += ["-v", f"{TOOL_CACHE_DIR}:{TOOL_CACHE_DIR}"]
         for host_dir, container_dir in self._CACHE_MOUNTS:
             args.extend(["-v", f"{cache_base}/{host_dir}:{container_dir}"])
         return args

@@ -154,3 +154,96 @@ def test_isolated_host_ignores_unsafe_overlays(
 
     assert effective.pools == [isolated]
     assert fixed_fields(isolated) >= {"runner_labels", "network_mode", "runner_image"}
+
+
+# ── docker_proxy pools ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def proxied(pool: PoolConfig) -> PoolConfig:
+    return replace(pool, name="ci", docker_proxy=True, memory_limit="4g")
+
+
+def _proxied_client(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, jit: Mock
+) -> tuple[DockerClient, Mock, Mock]:
+    import socket
+
+    from rorch import docker_client
+
+    monkeypatch.setattr(docker_client, "PROXY_DIR", str(tmp_path))
+    client = DockerClient(isolated_jit_config=jit)
+    launch = Mock(return_value=0)
+    capture = Mock(return_value=("", 0))
+    monkeypatch.setattr(client, "ensure_image", Mock(return_value=True))
+    monkeypatch.setattr(client, "_exec", launch)
+    monkeypatch.setattr(client, "_capture", capture)
+    real_mkdir = Path.mkdir
+
+    def mkdir_and_listen(self: Path, *args: Any, **kwargs: Any) -> None:
+        real_mkdir(self, *args, **kwargs)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(self / "docker.sock"))
+        listener.close()
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_and_listen)
+    return client, launch, capture
+
+
+def test_proxied_runner_gets_its_own_socket_a_work_volume_and_no_pat(
+    proxied: PoolConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jit = Mock(return_value="jit-fixture")
+    client, launch, capture = _proxied_client(monkeypatch, tmp_path, jit)
+
+    assert client.spawn_runner(proxied)
+    args = launch.call_args.args[0]
+    name = args[args.index("--name") + 1]
+    joined = " ".join(args)
+    assert "/var/run/docker.sock:/var/run/docker.sock" not in joined
+    assert f"type=bind,src={tmp_path}/{name}/docker.sock,dst=/var/run/docker.sock" in args
+    assert f"type=volume,src=rorch-work-{name},dst=/home/runner/actions-runner/_work" in args
+    assert "--tmpfs" not in args
+    assert "RORCH_JIT_CONFIG=jit-fixture" in args
+    assert proxied.pat not in joined
+    assert not any(arg.startswith("GITHUB_PAT=") for arg in args)
+    volume = capture.call_args.args[0]
+    assert volume[:4] == ["volume", "create", "--label", f"rorch.owner={name}"]
+    assert "o=size=2048m,uid=1000,gid=1000" in volume
+
+
+def test_proxied_runner_does_not_start_without_the_proxy(
+    proxied: PoolConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from rorch import docker_client
+
+    monkeypatch.setattr(docker_client, "PROXY_DIR", str(tmp_path))
+    monkeypatch.setattr(docker_client, "PROXY_SOCKET_WAIT", 0)
+    client = DockerClient(isolated_jit_config=Mock(return_value="jit"))
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(client, "ensure_image", Mock(return_value=True))
+    monkeypatch.setattr(client, "_exec", launch)
+
+    assert not client.spawn_runner(proxied)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("settings", [{"isolated": True}, {"docker_proxy": "yes"}])
+def test_rejects_invalid_docker_proxy_config(proxied: PoolConfig, settings: dict[str, Any]) -> None:
+    assert validation_errors([replace(proxied, **settings)])
+
+
+def test_loads_docker_proxy_from_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "config.yml"
+    path.write_text("""
+defaults:
+  docker_proxy: true
+pools:
+  - name: ci
+    owner: test-owner
+    repo: app
+""")
+    monkeypatch.setenv("GITHUB_PAT", "fake")
+    [loaded] = load_config(str(path))
+    assert loaded.docker_proxy is True
+    assert validation_errors([loaded]) == []

@@ -1,0 +1,366 @@
+# Copyright (c) 2026 Mechemsi. All rights reserved.
+# Licensed under the MIT License. See LICENSE file in the project root.
+
+import asyncio
+import json
+from typing import Any
+from urllib.parse import parse_qsl
+
+import pytest
+
+from rorch.dockerproxy.policy import (
+    OWNER_LABEL,
+    WORK_DIR,
+    Decision,
+    Policy,
+    RefusedError,
+    Request,
+    Runner,
+    check_path,
+    split_version,
+)
+
+ME = "gh-runner-pve3-ci-aaaa1111"
+OTHER = "gh-runner-pve3-deploy-petopolis-bbbb2222"
+SOCKET = f"/run/rorch-docker/{ME}/docker.sock"
+RUNNER = Runner(
+    name=ME,
+    socket_host_path=SOCKET,
+    work_volume=f"rorch-work-{ME}",
+    image="sha256:" + "1" * 64,
+    host_binds=frozenset({"/opt/hostedtoolcache", "/opt/runner-cache/ci/npm"}),
+)
+MINE_ID = "a" * 64
+THEIRS_ID = "b" * 64
+EXEC_MINE = "c" * 64
+EXEC_THEIRS = "d" * 64
+
+
+class FakeDaemon:
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], dict[str, Any]] = {
+            ("containers", "mine"): {"Id": MINE_ID, "Config": {"Labels": {OWNER_LABEL: ME}}},
+            ("containers", MINE_ID): {"Id": MINE_ID, "Config": {"Labels": {OWNER_LABEL: ME}}},
+            ("containers", OTHER): {"Id": THEIRS_ID, "Config": {"Labels": {}}},
+            ("containers", THEIRS_ID): {"Id": THEIRS_ID, "Config": {"Labels": {}}},
+            ("containers", "theirs"): {
+                "Id": THEIRS_ID,
+                "Config": {"Labels": {OWNER_LABEL: "gh-runner-x"}},
+            },
+            ("exec", EXEC_MINE): {"ContainerID": MINE_ID},
+            ("exec", EXEC_THEIRS): {"ContainerID": THEIRS_ID},
+            ("networks", "mynet"): {"Id": "n" * 64, "Labels": {OWNER_LABEL: ME}},
+            ("networks", "theirnet"): {"Id": "m" * 64, "Labels": {}},
+            ("volumes", "myvol"): {"Name": "myvol", "Labels": {OWNER_LABEL: ME}},
+            ("volumes", f"rorch-work-{ME}"): {"Name": "w", "Labels": {OWNER_LABEL: ME}},
+            ("volumes", "theirvol"): {"Name": "theirvol", "Labels": None},
+        }
+        self.created: list[str] = []
+
+    async def inspect(self, kind: str, ref: str) -> dict[str, Any] | None:
+        return self.objects.get((kind, ref))
+
+    async def create_volume(self, name: str, labels: dict[str, str]) -> bool:
+        self.created.append(name)
+        self.objects[("volumes", name)] = {"Name": name, "Labels": labels}
+        return True
+
+
+def decide(method: str, path: str, body: Any = None, query: str = "") -> Decision:
+    raw = json.dumps(body).encode() if body is not None else None
+    return asyncio.run(Policy(RUNNER, FakeDaemon()).decide(Request(method, path, query, raw)))
+
+
+def refused(method: str, path: str, body: Any = None, query: str = "") -> RefusedError:
+    with pytest.raises(RefusedError) as caught:
+        decide(method, path, body, query)
+    return caught.value
+
+
+def create(host: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    decision = decide("POST", "/containers/create", {"Image": "x", "HostConfig": host, **extra})
+    assert decision.body is not None
+    return json.loads(decision.body)
+
+
+# ── escapes the proxy must refuse ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        {"Privileged": True},
+        {"CapAdd": ["SYS_ADMIN"]},
+        {"CapAdd": ["ALL"]},
+        {"CapAdd": ["CAP_NET_ADMIN"]},
+        {"NetworkMode": "host"},
+        {"PidMode": "host"},
+        {"IpcMode": "host"},
+        {"UTSMode": "host"},
+        {"UsernsMode": "host"},
+        {"CgroupnsMode": "host"},
+        {"Devices": [{"PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda"}]},
+        {"DeviceRequests": [{"Driver": "nvidia", "Count": -1}]},
+        {"DeviceCgroupRules": ["a *:* rwm"]},
+        {"SecurityOpt": ["seccomp=unconfined"]},
+        {"SecurityOpt": ["apparmor=unconfined"]},
+        {"SecurityOpt": ["label=disable"]},
+        {"SecurityOpt": ["systempaths=unconfined"]},
+        {"MaskedPaths": []},
+        {"ReadonlyPaths": []},
+        {"CgroupParent": "/"},
+        {"Runtime": "io.containerd.runsc.v1"},
+        {"VolumeDriver": "local-persist"},
+        {"OomScoreAdj": -1000},
+        {"LogConfig": {"Type": "syslog", "Config": {}}},
+        {"Binds": ["/:/host"]},
+        {"Binds": ["/etc:/etc2:ro"]},
+        {"Binds": ["/opt/gh-runner:/x"]},
+        {"Binds": ["/root:/x"]},
+        {"Binds": ["/var/lib/docker:/x"]},
+        {"Binds": ["/opt/hostedtoolcache/../gh-runner:/x"]},
+        {"Binds": ["/opt/hostedtoolcache/node:/x"]},
+        {"Binds": [f"/run/rorch-docker/{OTHER}/docker.sock:/var/run/docker.sock"]},
+        {"Binds": ["/home/runner/actions-runner/_work:/w:rshared"]},
+        {"Binds": ["theirvol:/data"]},
+        {"Mounts": [{"Type": "bind", "Source": "/", "Target": "/host"}]},
+        {"Mounts": [{"Type": "bind", "Source": "/opt/gh-runner/.env", "Target": "/e"}]},
+        {"Mounts": [{"Type": "volume", "Source": "theirvol", "Target": "/v"}]},
+        {
+            "Mounts": [
+                {
+                    "Type": "volume",
+                    "Source": "newvol",
+                    "Target": "/v",
+                    "VolumeOptions": {
+                        "DriverConfig": {"Name": "local", "Options": {"o": "bind", "device": "/"}}
+                    },
+                }
+            ]
+        },
+        {"Mounts": [{"Type": "npipe", "Source": "x", "Target": "/x"}]},
+        {"NetworkMode": f"container:{OTHER}"},
+        {"PidMode": "container:theirs"},
+        {"NetworkMode": "theirnet"},
+        {"VolumesFrom": [OTHER]},
+        {"Links": ["theirs:db"]},
+    ],
+)
+def test_refuses_host_level_container_options(host: dict[str, Any]) -> None:
+    assert refused("POST", "/containers/create", {"Image": "x", "HostConfig": host}).status in (
+        403,
+        404,
+    )
+
+
+def test_refuses_endpoint_on_a_foreign_network() -> None:
+    body = {"Image": "x", "NetworkingConfig": {"EndpointsConfig": {"theirnet": {}}}}
+    assert refused("POST", "/containers/create", body).status == 403
+
+
+@pytest.mark.parametrize("sub", ["json", "logs", "export", "stop", "kill", "archive", "attach"])
+def test_refuses_calls_on_containers_it_did_not_create(sub: str) -> None:
+    assert refused("GET", f"/containers/{OTHER}/{sub}").status == 403
+    assert refused("POST", f"/containers/theirs/{sub}").status == 403
+
+
+def test_refuses_exec_rm_and_commit_on_foreign_containers() -> None:
+    assert refused("POST", f"/containers/{OTHER}/exec", {"Cmd": ["sh"]}).status == 403
+    assert refused("DELETE", f"/containers/{OTHER}").status == 403
+    assert refused("POST", "/commit", query=f"container={OTHER}").status == 403
+    assert refused("POST", f"/exec/{EXEC_THEIRS}/start").status == 403
+    assert refused("GET", f"/exec/{EXEC_THEIRS}/json").status == 403
+
+
+def test_refuses_privileged_exec_even_in_its_own_container() -> None:
+    assert refused("POST", "/containers/mine/exec", {"Cmd": ["sh"], "Privileged": True})
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/plugins/pull"),
+        ("GET", "/plugins"),
+        ("POST", "/swarm/init"),
+        ("GET", "/nodes"),
+        ("POST", "/services/create"),
+        ("GET", "/secrets"),
+        ("POST", "/configs/create"),
+        ("PUT", "/volumes/theirvol"),
+        ("GET", "/networks/theirnet"),
+        ("DELETE", "/volumes/theirvol"),
+        ("POST", "/containers/mine/bogus"),
+        ("DELETE", "/containers/mine/exec"),
+    ],
+)
+def test_refuses_daemon_wide_and_unknown_calls(method: str, path: str) -> None:
+    assert refused(method, path).status in (403, 404)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"Name": "n", "Driver": "macvlan", "Options": {"parent": "eth0"}},
+        {"Name": "n", "Options": {"com.docker.network.bridge.name": "docker0"}},
+        {"Name": "n", "IPAM": {"Config": [{"Subnet": "192.168.1.0/24"}]}},
+        {"Name": "n", "ConfigFrom": {"Network": "x"}},
+        {"Name": "n", "Scope": "swarm"},
+    ],
+)
+def test_refuses_networks_that_reach_the_host(body: dict[str, Any]) -> None:
+    assert refused("POST", "/networks/create", body).status == 403
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"Name": "v", "DriverOpts": {"type": "none", "o": "bind", "device": "/"}},
+        {"Name": "v", "DriverOpts": {"type": "tmpfs", "device": "tmpfs", "o": "bind"}},
+        {"Name": "v", "Driver": "local-persist"},
+        {"Name": "theirvol"},
+    ],
+)
+def test_refuses_volumes_that_reach_the_host_or_another_job(body: dict[str, Any]) -> None:
+    assert refused("POST", "/volumes/create", body).status == 403
+
+
+def test_refuses_host_network_builds() -> None:
+    assert refused("POST", "/build", query="networkmode=host&t=x").status == 403
+
+
+@pytest.mark.parametrize(
+    "path", ["/containers/../plugins", "/containers//x", "/images/%2e%2e/json", "/a/./b"]
+)
+def test_refuses_paths_a_router_could_read_differently(path: str) -> None:
+    with pytest.raises(RefusedError):
+        check_path(path)
+
+
+# ── what normal CI needs ─────────────────────────────────────────────────────
+
+
+def test_stamps_the_owner_on_create() -> None:
+    body = create({}, Labels={OWNER_LABEL: "someone-else", "app": "x"})
+    assert body["Labels"] == {OWNER_LABEL: ME, "app": "x"}
+
+
+def test_maps_the_runner_paths_github_mounts_into_container_jobs() -> None:
+    work = f"{WORK_DIR}/repo/repo"
+    body = create(
+        {
+            "Binds": [
+                "/var/run/docker.sock:/var/run/docker.sock",
+                f"{work}:/__w/repo/repo",
+                f"{WORK_DIR}/_temp:/__w/_temp",
+                "/home/runner/actions-runner/externals:/__e:ro",
+                "/opt/hostedtoolcache:/__t",
+                "cachevol:/cache",
+            ]
+        }
+    )
+    host = body["HostConfig"]
+    assert host["Binds"] == [
+        f"{SOCKET}:/var/run/docker.sock",
+        "/opt/hostedtoolcache:/__t",
+        "cachevol:/cache",
+    ]
+    work_mount, temp_mount, externals = host["Mounts"]
+    assert work_mount == {
+        "Type": "volume",
+        "Source": f"rorch-work-{ME}",
+        "Target": "/__w/repo/repo",
+        "ReadOnly": False,
+        "VolumeOptions": {"NoCopy": True, "Subpath": "repo/repo"},
+    }
+    assert temp_mount["VolumeOptions"]["Subpath"] == "_temp"
+    assert externals == {
+        "Type": "image",
+        "Source": RUNNER.image,
+        "Target": "/__e",
+        "ReadOnly": True,
+        "ImageOptions": {"Subpath": "home/runner/actions-runner/externals"},
+    }
+
+
+def test_creates_a_missing_named_volume_as_its_own() -> None:
+    daemon = FakeDaemon()
+    request = Request(
+        "POST", "/containers/create", "", json.dumps({"HostConfig": {"Binds": ["new:/d"]}}).encode()
+    )
+    asyncio.run(Policy(RUNNER, daemon).decide(request))
+    assert daemon.created == ["new"]
+    assert daemon.objects[("volumes", "new")]["Labels"] == {OWNER_LABEL: ME}
+
+
+def test_allows_default_caps_tmpfs_own_networks_and_compose_options() -> None:
+    body = create(
+        {
+            "CapAdd": ["NET_BIND_SERVICE", "CAP_CHOWN"],
+            "NetworkMode": "mynet",
+            "SecurityOpt": ["no-new-privileges:true"],
+            "Tmpfs": {"/run": "size=64m"},
+            "PortBindings": {"5432/tcp": [{"HostPort": ""}]},
+            "Mounts": [{"Type": "tmpfs", "Target": "/tmp"}, {"Type": "volume", "Target": "/anon"}],
+            "IpcMode": "shareable",
+        },
+        NetworkingConfig={"EndpointsConfig": {"mynet": {"Aliases": ["db"]}}},
+    )
+    assert body["HostConfig"]["NetworkMode"] == "mynet"
+
+
+def test_rewrites_owned_calls_to_the_full_id() -> None:
+    assert decide("POST", "/containers/mine/start").path == f"/containers/{MINE_ID}/start"
+    assert decide("GET", "/containers/mine/attach/ws").path == f"/containers/{MINE_ID}/attach/ws"
+    assert decide("DELETE", "/containers/mine").path == f"/containers/{MINE_ID}"
+    assert decide("POST", "/networks/mynet/connect", {"Container": "mine"}).path == (
+        "/networks/" + "n" * 64 + "/connect"
+    )
+    commit = decide("POST", "/commit", query="container=mine&repo=x")
+    assert ("container", MINE_ID) in parse_qsl(commit.query or "")
+    assert decide("POST", f"/exec/{EXEC_MINE}/start") == Decision()
+
+
+def test_adds_the_owner_filter_to_lists_and_prunes() -> None:
+    query = decide("GET", "/containers/json", query='all=1&filters={"label":["x=1"]}').query
+    filters = json.loads(dict(parse_qsl(query or ""))["filters"])
+    assert filters["label"] == ["x=1", f"{OWNER_LABEL}={ME}"]
+    legacy = decide("POST", "/volumes/prune", query='filters={"label":{"a":true}}').query
+    assert json.loads(dict(parse_qsl(legacy or ""))["filters"])["label"] == [
+        "a",
+        f"{OWNER_LABEL}={ME}",
+    ]
+    assert decide("GET", "/networks").query
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/_ping"),
+        ("HEAD", "/_ping"),
+        ("GET", "/version"),
+        ("GET", "/info"),
+        ("POST", "/images/create"),
+        ("GET", "/images/ghcr.io/mechemsi/x:1/json"),
+        ("POST", "/images/node:22/tag"),
+        ("POST", "/build"),
+        ("POST", "/grpc"),
+        ("POST", "/session"),
+        ("POST", "/auth"),
+    ],
+)
+def test_passes_shared_calls(method: str, path: str) -> None:
+    assert decide(method, path) == Decision()
+
+
+def test_allows_tmpfs_volumes_and_own_names() -> None:
+    body = {
+        "Name": "v",
+        "DriverOpts": {"type": "tmpfs", "device": "tmpfs", "o": "size=1g,uid=1000"},
+    }
+    created = json.loads(decide("POST", "/volumes/create", body).body or b"")
+    assert created["Labels"] == {OWNER_LABEL: ME}
+
+
+def test_split_version() -> None:
+    assert split_version("/v1.47/containers/json") == ("/v1.47", "/containers/json")
+    assert split_version("/_ping") == ("", "/_ping")

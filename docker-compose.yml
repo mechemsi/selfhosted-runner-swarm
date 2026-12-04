@@ -59,6 +59,26 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock   # manage runner containers
       - ./config.yml:/app/config.yml:ro             # pool config (hot-reload on restart)
       - ./runner-image:/app/runner-image:ro         # dev fallback: builds a bare-named runner_image (gh-runner:latest) if missing
+      - /run/rorch-docker:/run/rorch-docker         # docker_proxy pools: asks the proxy for one socket per runner
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Filtered Docker socket per runner for docker_proxy pools (orchestrator/rorch/dockerproxy).
+  # Same image as the orchestrator. No network: it only talks unix sockets. Runners on
+  # other pools are unaffected; with no docker_proxy pool it serves nothing.
+  docker-proxy:
+    image: ghcr.io/mechemsi/rorch-orchestrator:${RORCH_VERSION:-latest}
+    build: ./orchestrator
+    container_name: rorch-docker-proxy
+    restart: unless-stopped
+    command: ["python3", "-u", "-m", "rorch.dockerproxy"]
+    network_mode: none
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /run/rorch-docker:/run/rorch-docker
     logging:
       driver: json-file
       options:
