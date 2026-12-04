@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from rorch import hostmetrics
 from rorch.hostmetrics import HostMetrics
 
@@ -62,3 +64,33 @@ def test_free_cores_and_hot() -> None:
     overloaded = HostMetrics(6, 16, 40.0, 1, 1, 50.0)
     assert overloaded.free_cores == 0
     assert overloaded.as_dict()["free_cores"] == 0
+
+
+def test_parse_remote_reads_the_runner_hosts_metrics() -> None:
+    parse_remote = hostmetrics.parse_remote
+
+    metrics = parse_remote(
+        "cores 6\ncpus 16\nload 3.5\nmem MemTotal:       65536000 kB\n"
+        "mem MemAvailable:   32768000 kB\ntemp acpitz|temp1|30000\n"
+        "temp k10temp|Tctl|71250\ntemp k10temp|Tccd1|60000\n"
+    )
+    assert metrics is not None
+    assert (metrics.cores, metrics.cpu_count, metrics.load1) == (6, 16, 3.5)
+    assert (metrics.mem_total_mb, metrics.mem_available_mb) == (64000, 32000)
+    assert metrics.temp_c == 71.25
+
+
+def test_parse_remote_rejects_incomplete_output() -> None:
+    parse_remote = hostmetrics.parse_remote
+
+    assert parse_remote("cores 6\n") is None
+    assert parse_remote("") is None
+
+
+def test_read_falls_back_to_this_host_when_remote_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    monkeypatch.setenv(hostmetrics.METRICS_CONTAINER_ENV, "rorch-metrics")
+    monkeypatch.setattr(hostmetrics, "read_remote", lambda _name: None)
+    assert hostmetrics.read().cores >= 1

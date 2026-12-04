@@ -594,12 +594,24 @@ job on that Docker host can read it with `docker inspect`. With `jit: true` (per
 label sent) and the runner gets only that one-job config. The socket, caches and toolcache stay
 as they are, so jobs work unchanged.
 
-What it does not do: a job with the socket can still read other runners on the host, their
-one-job configs and the orchestrator's own environment, if the orchestrator runs on the same
-Docker daemon. Keep the orchestrator's secrets out of reach of that daemon for the PAT to be
-really gone from the jobs' side. `jit` is GitHub-only (Gitea has no JIT registration), and
-config.yml-only: the dashboard cannot turn it off, and once any pool on a host uses it, pools
-created through the API get it too. A host that mixes jit and PAT pools logs a warning.
+**On its own, jit does not protect the token.** A job with the socket can `docker inspect` the
+orchestrator's container and read every PAT in its environment, or start a container that
+mounts the host's `/` and read `.env`. jit only helps when the orchestrator does not run on the
+runners' Docker daemon: run it on another host and point it at the runner host's daemon over
+mutual TLS (`DOCKER_HOST=tcp://<runner-host>:2376`, `DOCKER_TLS_VERIFY=1`, client certificate on
+the orchestrator host only, the daemon's TCP port open to that one address). Then no PAT exists
+on the runner host and each runner holds one one-job config. A job can still read sibling
+runners and their one-job configs through the local socket.
+
+With the orchestrator on another host, set `RORCH_METRICS_CONTAINER` to the name of a small
+long-running container on the runner host (any image with `sh`, e.g. busybox running
+`sleep infinity`, `--network none --read-only`): federation then reads cores, load, memory and
+CPU temperature of the runner host through `docker exec`, not the orchestrator's own host. If it
+cannot be read, the orchestrator logs a warning and uses its own host's values.
+
+`jit` is GitHub-only (Gitea has no JIT registration), and config.yml-only: the dashboard cannot
+turn it off, and once any pool on a host uses it, pools created through the API get it too. A
+host that mixes jit and PAT pools logs a warning.
 
 ```yaml
 defaults:

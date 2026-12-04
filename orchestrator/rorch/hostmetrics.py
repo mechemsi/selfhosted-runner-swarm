@@ -7,10 +7,31 @@ Read from /proc and /sys inside the orchestrator container. In an LXC without lx
 load and memory are the physical host's, which is what peers need to compare.
 """
 
+import logging
 import math
 import os
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+# Set when the orchestrator runs on another host than its runners (Docker over TCP):
+# a small long-running container on the runner host, read with `docker exec`, so
+# peers compare the runner host's cores, load and temperature, not the orchestrator's.
+METRICS_CONTAINER_ENV = "RORCH_METRICS_CONTAINER"
+_REMOTE_SCRIPT = r"""
+echo "cores $(nproc)"
+echo "cpus $(getconf _NPROCESSORS_CONF)"
+echo "load $(cut -d' ' -f1 /proc/loadavg)"
+grep -E '^(MemTotal|MemAvailable):' /proc/meminfo | sed 's/^/mem /'
+for c in /sys/class/hwmon/hwmon*; do
+  n=$(cat "$c/name" 2>/dev/null) || continue
+  for l in "$c"/temp*_label; do
+    [ -r "$l" ] && echo "temp $n|$(cat "$l")|$(cat "${l%_label}_input" 2>/dev/null)"
+  done
+done
+"""
 
 # hwmon chip name -> the label of its package/die sensor. First match wins.
 CPU_SENSORS = (("k10temp", "Tctl"), ("zenpower", "Tdie"), ("coretemp", "Package id 0"))
@@ -39,6 +60,12 @@ class HostMetrics:
 
 
 def read(root: str = "/") -> HostMetrics:
+    container = os.environ.get(METRICS_CONTAINER_ENV, "").strip()
+    if container:
+        remote = read_remote(container)
+        if remote is not None:
+            return remote
+        log.warning("Host metrics from %s unreadable; using this host's", container)
     base = Path(root)
     return HostMetrics(
         cores=_cores(),
@@ -99,3 +126,50 @@ def _text(path: Path) -> str:
         return path.read_text().strip()
     except OSError:
         return ""
+
+
+def read_remote(container: str, timeout: float = 10) -> HostMetrics | None:
+    """Metrics of the Docker host that runs `container`; None if it cannot be read."""
+    try:
+        done = subprocess.run(
+            ["docker", "exec", container, "sh", "-c", _REMOTE_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return parse_remote(done.stdout)
+
+
+def parse_remote(text: str) -> HostMetrics | None:
+    values: dict[str, str] = {}
+    temps: dict[tuple[str, str], str] = {}
+    for line in text.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "mem":
+            name, _, amount = rest.partition(":")
+            values[name] = amount.split()[0] if amount.split() else ""
+        elif kind == "temp":
+            chip, label, value = [*rest.split("|"), "", ""][:3]
+            temps.setdefault((chip, label), value.strip())
+        elif kind in {"cores", "cpus", "load"}:
+            values[kind] = rest.strip()
+    try:
+        cores = int(values["cores"])
+        cpus = int(values.get("cpus") or cores)
+        load1 = float(values["load"])
+        mem_total = int(values.get("MemTotal") or 0) // 1024
+        mem_available = int(values.get("MemAvailable") or 0) // 1024
+    except (KeyError, ValueError):
+        return None
+    temp_c = None
+    for chip, label in CPU_SENSORS:
+        value = temps.get((chip, label), "")
+        if value.lstrip("-").isdigit():
+            temp_c = int(value) / 1000
+            break
+    return HostMetrics(cores, cpus, load1, mem_total, mem_available, temp_c)

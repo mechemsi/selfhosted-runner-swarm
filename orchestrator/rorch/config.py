@@ -104,9 +104,11 @@ class PoolConfig:
     isolated: bool = False
     # A GitHub pool with `jit: true` keeps the host Docker socket and caches, but its
     # runners get no PAT: rorch registers each one just in time and passes only the
-    # one-job config, as for isolated pools. A job can still read sibling runners and
-    # their configs through the socket; jit only keeps the long-lived token out of
-    # every runner. config.yml only (also under `defaults:`).
+    # one-job config, as for isolated pools. On its own this does NOT protect the token:
+    # any job with the socket can read the orchestrator's environment if the orchestrator
+    # runs on that Docker daemon. It protects the PAT only together with an orchestrator
+    # on another host, driving this daemon over mutual TLS. config.yml only (also under
+    # `defaults:`).
     jit: bool = False
     main_workflow: str = ""
     main_runner_group_id: int = 0
@@ -581,7 +583,8 @@ def validation_warnings(pools: list[PoolConfig]) -> list[str]:
             warnings.append(
                 f"Pool '{p.name}' still hands GITHUB_PAT to its runners while other pools on "
                 f"this host use jit. Any job with the host Docker socket can read that PAT "
-                f"with `docker inspect`; set jit: true on it too."
+                f"with `docker inspect`; set jit: true on it too (and run the orchestrator off "
+                f"the runners' Docker host, or jit protects nothing)."
             )
         tmpfs = parse_size(p.effective_work_tmpfs_size) if p.work_tmpfs_enabled else None
         memory = parse_size(p.memory_limit)
