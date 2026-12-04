@@ -586,6 +586,26 @@ any directory a job can write. It is `config.yml` only, not a dashboard tunable.
 Jobs on the ordinary pool must then ask for a label the gated runner lacks (e.g. `docker`):
 `[self-hosted, linux]` alone also matches the gated runner, whose hook would fail the job.
 
+### JIT registration on ordinary pools (`jit: true`)
+
+By default an ordinary runner gets `GITHUB_PAT` in its environment and registers itself. Every
+job on that Docker host can read it with `docker inspect`. With `jit: true` (per pool, or under
+`defaults:`) the orchestrator registers each runner just in time (`generate-jitconfig`, every
+label sent) and the runner gets only that one-job config. The socket, caches and toolcache stay
+as they are, so jobs work unchanged.
+
+What it does not do: a job with the socket can still read other runners on the host, their
+one-job configs and the orchestrator's own environment, if the orchestrator runs on the same
+Docker daemon. Keep the orchestrator's secrets out of reach of that daemon for the PAT to be
+really gone from the jobs' side. `jit` is GitHub-only (Gitea has no JIT registration), and
+config.yml-only: the dashboard cannot turn it off, and once any pool on a host uses it, pools
+created through the API get it too. A host that mixes jit and PAT pools logs a warning.
+
+```yaml
+defaults:
+  jit: true
+```
+
 ### Isolated pools: deploy runners on a host of their own
 
 A gated pool still shares the host with every other pool: its runners get the host Docker

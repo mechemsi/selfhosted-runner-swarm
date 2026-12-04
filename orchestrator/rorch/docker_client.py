@@ -817,13 +817,18 @@ class DockerClient:
                     f"RORCH_MAIN_JIT_CONFIG={config}",
                 ]
             )
-        elif pool.isolated:
-            # No host socket, no shared caches, no PAT: a one-job registration only.
+        elif pool.uses_jit_config:
+            # No PAT: a one-job registration only. Isolated pools also get no host
+            # socket and no shared caches; jit pools keep both.
             config = self._isolated_jit_config(pool, name) if self._isolated_jit_config else None
             if not config:
-                self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no isolated JIT config")
+                self._record(EVENT_SPAWN_FAILED, pool=pool.name, reason="no JIT config")
                 return False
-            args.extend(["-e", f"RORCH_JIT_CONFIG={config}", "-e", "RORCH_NO_DOCKER=1"])
+            args.extend(["-e", f"RORCH_JIT_CONFIG={config}"])
+            if pool.isolated:
+                args.extend(["-e", "RORCH_NO_DOCKER=1"])
+            else:
+                args.extend(self._shared_mounts(pool))
         else:
             args.extend(self._shared_mounts(pool))
 
@@ -856,7 +861,7 @@ class DockerClient:
                     f"GITEA_RUNNER_REGISTRATION_TOKEN={token}",
                 ]
             )
-        elif not pool.is_main_trusted and not pool.isolated:
+        elif not pool.is_main_trusted and not pool.uses_jit_config:
             args.extend(["-e", f"GITHUB_PAT={pool.pat}"])
 
         args.extend(
