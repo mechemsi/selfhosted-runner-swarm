@@ -1,3 +1,9 @@
+## [1.8.0](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.7.0...v1.8.0) (2026-12-04)
+
+### Features
+
+* **pools:** jit registration for socket pools, remote host metrics ([#67](https://github.com/mechemsi/selfhosted-runner-swarm/issues/67)) ([34d637e](https://github.com/mechemsi/selfhosted-runner-swarm/commit/34d637eb29797f77347a68f8800a7b3ce3b873a0))
+
 ## [1.7.0](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.6.4...v1.7.0) (2026-12-03)
 
 ### Features
