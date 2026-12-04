@@ -23,7 +23,7 @@ from typing import Any
 
 from flask import Flask, jsonify, request
 
-from rorch.hostmetrics import HostMetrics
+from rorch.hostmetrics import MAX_CORES, HostMetrics
 
 log = logging.getLogger(__name__)
 
@@ -162,7 +162,6 @@ def build_snapshot(
 
 
 MAX_COUNT = 1000
-MAX_CORES = 1024
 
 
 def _number(value: object, low: float, high: float, what: str) -> float:

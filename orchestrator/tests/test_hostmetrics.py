@@ -87,10 +87,50 @@ def test_parse_remote_rejects_incomplete_output() -> None:
     assert parse_remote("") is None
 
 
-def test_read_falls_back_to_this_host_when_remote_fails(
+@pytest.mark.parametrize(
+    "text",
+    [
+        "cores 6\ncpus 16\nload nan\n",
+        "cores 6\ncpus 16\nload inf\n",
+        "cores 6\ncpus 16\nload -1\n",
+        "cores 100000\ncpus 100000\nload 1\n",
+        "cores 32\ncpus 16\nload 1\n",
+        "cores 0\ncpus 16\nload 1\n",
+        "cores 6\ncpus 16\nload 1\nmem MemTotal: 10 kB\nmem MemAvailable: 99999999 kB\n",
+        "cores 6\ncpus 16\nload 1\ntemp k10temp|Tctl|999000\n",
+        "cores 6\ncpus 16\nload 1\n" + "x" * (70 * 1024),
+    ],
+)
+def test_parse_remote_rejects_spoofed_values(text: str) -> None:
+    assert hostmetrics.parse_remote(text) is None
+
+
+def test_unreadable_remote_metrics_give_no_spare_cores(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(hostmetrics.METRICS_CONTAINER_ENV, "a" * 64)
+    monkeypatch.setattr(hostmetrics, "read_remote", lambda _name, _image: None)
+    metrics = hostmetrics.read()
+    assert metrics == hostmetrics.SAFE_METRICS
+    assert metrics.free_cores == 0
+    assert not metrics.is_hot(85)
+
+
+def test_remote_reader_requires_a_pinned_container_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(hostmetrics, "_run", lambda args, _t: calls.append(args) or "")
+    assert hostmetrics.read_remote("rorch-metrics") is None
+    assert hostmetrics.read_remote("a" * 64, "latest") is None
+    assert calls == []
+
+
+def test_remote_reader_refuses_a_container_with_another_image(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    calls: list[list[str]] = []
 
-    monkeypatch.setenv(hostmetrics.METRICS_CONTAINER_ENV, "rorch-metrics")
-    monkeypatch.setattr(hostmetrics, "read_remote", lambda _name: None)
-    assert hostmetrics.read().cores >= 1
+    def run(args: list[str], _timeout: float) -> str:
+        calls.append(args)
+        return "sha256:" + "b" * 64 + "\n"
+
+    monkeypatch.setattr(hostmetrics, "_run", run)
+    assert hostmetrics.read_remote("a" * 64, "sha256:" + "c" * 64) is None
+    assert [c[1] for c in calls] == ["inspect"]

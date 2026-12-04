@@ -603,11 +603,14 @@ the orchestrator host only, the daemon's TCP port open to that one address). The
 on the runner host and each runner holds one one-job config. A job can still read sibling
 runners and their one-job configs through the local socket.
 
-With the orchestrator on another host, set `RORCH_METRICS_CONTAINER` to the name of a small
-long-running container on the runner host (any image with `sh`, e.g. busybox running
-`sleep infinity`, `--network none --read-only`): federation then reads cores, load, memory and
-CPU temperature of the runner host through `docker exec`, not the orchestrator's own host. If it
-cannot be read, the orchestrator logs a warning and uses its own host's values.
+With the orchestrator on another host, set `RORCH_METRICS_CONTAINER` to the **full ID** of a
+small long-running container on the runner host (busybox running `sleep infinity`,
+`--network none --read-only --cap-drop ALL --security-opt no-new-privileges`) and
+`RORCH_METRICS_IMAGE` to its image ID: federation then reads the runner host's cores, load, memory
+and CPU temperature through `docker exec`, not the orchestrator host's. Jobs share that daemon, so
+they can stop, pause or exec into the container: treat the values as spoofable. They are capped
+(64 KiB), range-checked, and any failure or implausible value gives "no spare cores" (never more
+than this host's real share, never "hot", so CI keeps running on it).
 
 `jit` is GitHub-only (Gitea has no JIT registration), and config.yml-only: the dashboard cannot
 turn it off, and once any pool on a host uses it, pools created through the API get it too. A
