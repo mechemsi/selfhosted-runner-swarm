@@ -34,7 +34,7 @@ from urllib.parse import parse_qsl, urlencode
 
 from rorch.dockerproxy import schema
 from rorch.dockerproxy.errors import RefusedError
-from rorch.dockerproxy.images import in_namespace, namespace, public_registry
+from rorch.dockerproxy.images import in_namespace, namespace, public_host, public_registry
 
 OWNER_LABEL = "rorch.owner"
 RUNNER_DIR = "/home/runner/actions-runner"
@@ -210,6 +210,32 @@ def check_path(path: str) -> None:
         raise RefusedError(400, "rorch docker proxy: malformed path")
 
 
+def _strict_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # The daemon (Go encoding/json) matches field names case-insensitively and keeps
+    # the last duplicate: refuse any key that could be read two ways.
+    folded = {key.lower() for key, _ in pairs}
+    if len(folded) != len(pairs):
+        raise RefusedError(400, "rorch docker proxy: duplicate or case-colliding JSON keys")
+    return dict(pairs)
+
+
+def _canonical_query(query: str) -> str:
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise RefusedError(400, "rorch docker proxy: repeated query keys")
+    return urlencode(pairs)
+
+
+def _canonical_body(body: bytes) -> bytes:
+    if not body.strip():
+        return body
+    try:
+        data = json.loads(body, object_pairs_hook=_strict_pairs)
+    except ValueError as exc:
+        raise RefusedError(400, "rorch docker proxy: request body is not JSON") from exc
+    return json.dumps(data).encode()
+
+
 def _json_object(body: bytes | None) -> dict[str, Any]:
     if not body:
         return {}
@@ -326,6 +352,9 @@ def _check_tmpfs_options(options: dict[str, Any]) -> None:
 
 
 def _check_subnets(ipam: dict[str, Any]) -> None:
+    schema.only(ipam, schema.IPAM, "IPAM")
+    for entry in _list(ipam.get("Config"), "IPAM.Config"):
+        schema.only(_dict(entry, "IPAM.Config entry"), schema.IPAM_CONFIG, "IPAM.Config")
     if ipam.get("Driver") not in (None, "", "default"):
         raise _refuse("IPAM driver")
     for entry in _list(ipam.get("Config"), "IPAM.Config"):
@@ -364,11 +393,24 @@ class Policy:
         raise _refuse(f"{method} {path}")
 
     async def decide(self, request: Request) -> Decision:
-        """The forwarded form of `request`, or RefusedError."""
+        """The forwarded form of `request`, or RefusedError.
+
+        Only a canonical query and body are forwarded: re-encoded from the values the
+        checks saw, so the daemon cannot read a duplicate key or odd encoding differently.
+        """
         route, match = self.route(request.method, request.path)
+        raw_query, raw_body = request.query, request.body
+        query = _canonical_query(raw_query)
+        body = None if raw_body is None else _canonical_body(raw_body)
+        request = Request(request.method, request.path, query, body)
         if route.query != "container":
             _check_query(request, schema.QUERY[route.query], request.path)
-        return await route.handler(self, request, match)
+        decision = await route.handler(self, request, match)
+        if decision.query is None and query != raw_query:
+            decision.query = query
+        if decision.body is None and body is not None and body != raw_body:
+            decision.body = body
+        return decision
 
     # ── ownership ──────────────────────────────────────────────────────────
 
@@ -437,6 +479,7 @@ class Policy:
         oom = host.get("OomScoreAdj")
         if isinstance(oom, int) and oom < 0:
             raise _refuse("a negative OomScoreAdj")
+        schema.only(_dict(host.get("LogConfig"), "LogConfig"), schema.LOG_CONFIG, "LogConfig")
         log_type = _dict(host.get("LogConfig"), "LogConfig").get("Type") or ""
         if log_type not in ALLOWED_LOG_DRIVERS:
             raise _refuse(f"log driver {log_type}")
@@ -683,6 +726,8 @@ async def _build(policy: Policy, request: Request, match: re.Match[str]) -> Deci
 
 async def _image_create(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
     values = dict(parse_qsl(request.query, keep_blank_values=True))
+    if "fromSrc" in values and "fromImage" in values:
+        raise _refuse("image create with both fromSrc and fromImage")
     if "fromSrc" in values:
         if values["fromSrc"] != "-":
             raise _refuse("image import from a URL")
@@ -705,7 +750,7 @@ async def _auth(policy: Policy, request: Request, match: re.Match[str]) -> Decis
     schema.only(body, schema.AUTH, "auth")
     server = str(body.get("serveraddress") or "docker.io")
     host = server.split("://", 1)[-1].split("/", 1)[0]
-    if not public_registry(f"{host}/x" if "." in host or ":" in host else "x"):
+    if not public_host(host):
         raise _refuse(f"registry login to {host}")
     return Decision()
 

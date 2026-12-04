@@ -365,7 +365,7 @@ def test_rewrites_owned_calls_to_the_full_id() -> None:
     )
     commit = decide("POST", "/commit", query=f"container=mine&repo={NS}/x")
     assert ("container", MINE_ID) in parse_qsl(commit.query or "")
-    assert decide("POST", f"/exec/{EXEC_MINE}/start") == Decision()
+    assert decide("POST", f"/exec/{EXEC_MINE}/start").path is None
 
 
 def test_adds_the_owner_filter_to_lists_and_prunes() -> None:
@@ -393,11 +393,11 @@ def test_adds_the_owner_filter_to_lists_and_prunes() -> None:
     ],
 )
 def test_passes_shared_calls(method: str, path: str) -> None:
-    assert decide(method, path) == Decision()
+    assert decide(method, path).path is None
 
 
 def test_registry_login_and_pulls_only_reach_public_registries() -> None:
-    assert decide("POST", "/auth", {"serveraddress": "ghcr.io", "username": "u"}) == Decision()
+    assert decide("POST", "/auth", {"serveraddress": "ghcr.io", "username": "u"}).path is None
     assert refused("POST", "/auth", {"serveraddress": "192.168.1.184:3000"}).status == 403
     assert refused("POST", "/images/create", query="fromImage=192.168.1.97:8006/x").status == 403
     assert refused("POST", "/images/registry.lan/x/push").status == 403
@@ -464,7 +464,7 @@ def test_finding2_build_options_are_allow_listed(query: str) -> None:
 
 def test_finding2_normal_builds_pass() -> None:
     query = f"t={NS}/ci:abc&networkmode=default&version=2&buildargs={{}}&extrahosts=a:1.2.3.4"
-    assert decide("POST", "/build", query=query) == Decision()
+    assert decide("POST", "/build", query=query).path is None
 
 
 def test_finding3_system_df_is_refused_and_info_trimmed() -> None:
@@ -491,8 +491,8 @@ def test_finding4_no_url_imports(query: str) -> None:
 
 
 def test_finding4_pull_and_stdin_import_pass() -> None:
-    assert decide("POST", "/images/create", query="fromImage=postgres&tag=16") == Decision()
-    assert decide("POST", "/images/create", query=f"fromSrc=-&repo={NS}/i&tag=1") == Decision()
+    assert decide("POST", "/images/create", query="fromImage=postgres&tag=16").path is None
+    assert decide("POST", "/images/create", query=f"fromSrc=-&repo={NS}/i&tag=1").path is None
 
 
 # ── second review round 2026-12-04: namespace, not a denylist ───────────────
@@ -527,7 +527,7 @@ def test_round2a_lookalike_names_are_not_the_namespace(name: str) -> None:
     "name", [f"{NS}/app:2", f"docker.io/{NS}/app", f"index.docker.io/{NS}/a/b:c"]
 )
 def test_round2a_names_in_the_namespace_are_writable(name: str) -> None:
-    assert decide("POST", "/build", query=f"t={name}") == Decision()
+    assert decide("POST", "/build", query=f"t={name}").path is None
 
 
 @pytest.mark.parametrize(
@@ -552,7 +552,7 @@ def test_round2b_default_and_own_outputs_pass() -> None:
         '[{"Type":"moby","Attrs":{}}]',
         f'[{{"Type":"moby","Attrs":{{"name":"{NS}/a"}}}}]',
     ]:
-        assert decide("POST", "/build", query=urlencode({"outputs": outputs})) == Decision()
+        assert decide("POST", "/build", query=urlencode({"outputs": outputs})).path is None
 
 
 @pytest.mark.parametrize(
@@ -571,8 +571,8 @@ def test_round2c_delete_and_tag_source_resolve_the_image(ref: str) -> None:
 
 
 def test_round2c_own_images_can_be_retagged_and_deleted() -> None:
-    assert decide("DELETE", f"/images/{NS}/app:1") == Decision()
-    assert decide("DELETE", f"/images/sha256:{MY_IMAGE}") == Decision()
+    assert decide("DELETE", f"/images/{NS}/app:1").path is None
+    assert decide("DELETE", f"/images/sha256:{MY_IMAGE}").path is None
     tag = decide("POST", f"/images/{NS}/app:1/tag", query=f"repo={NS}/app&tag=2")
     assert tag.path == f"/images/sha256:{MY_IMAGE}/tag"
 
@@ -613,3 +613,75 @@ def test_round2_unknown_query_keys_and_body_fields_are_refused(
 def test_round2_cli_zero_values_pass() -> None:
     body = create({"Privileged": False, "Devices": [], "DeviceRequests": None, "CgroupParent": ""})
     assert "HostConfig" in body
+
+
+# ── third review round 2026-12-04: one reading of every key ─────────────────
+
+
+@pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        (f"/images/{NS}/app:1/tag", f"repo=node&repo={NS}/x"),
+        ("/build", f"t=node:22&t={NS}/x"),
+        ("/images/create", "fromSrc=-&fromSrc=http://192.168.1.97/x&repo=" + NS + "/i"),
+        ("/images/create", f"fromSrc=-&repo={NS}/i&fromImage=192.168.1.184:3000/x/y"),
+        ("/images/create", "fromImage=node&fromSrc=http://192.168.1.97/x"),
+    ],
+)
+def test_round3_repeated_or_conflicting_query_keys_are_refused(path: str, query: str) -> None:
+    assert refused("POST", path, query=query).status in (400, 403)
+
+
+def test_round3_forwards_a_canonical_query() -> None:
+    decision = decide("POST", "/build", query=f"t={NS}/x&target=a;networkmode=host")
+    assert decision.query == urlencode({"t": f"{NS}/x", "target": "a;networkmode=host"})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"Image":"x","HostConfig":{"Privileged":false,"privileged":true}}',
+        b'{"Image":"x","HostConfig":{},"HostConfig":{"Privileged":true}}',
+        b'{"Image":"x","hostconfig":{"Privileged":true}}',
+    ],
+)
+def test_round3_duplicate_and_case_colliding_json_keys_are_refused(raw: bytes) -> None:
+    with pytest.raises(RefusedError):
+        asyncio.run(
+            Policy(RUNNER, FakeDaemon()).decide(Request("POST", "/containers/create", "", raw))
+        )
+
+
+def test_round3_forwards_a_canonical_body() -> None:
+    raw = b'{"Name": "n",  "Driver": "bridge"}'
+    decision = asyncio.run(
+        Policy(RUNNER, FakeDaemon()).decide(Request("POST", "/networks/create", "", raw))
+    )
+    assert json.loads(decision.body or b"") == {
+        "Name": "n",
+        "Driver": "bridge",
+        "Labels": {OWNER_LABEL: ME},
+    }
+
+
+@pytest.mark.parametrize(
+    "server", ["localhost:5000", "registry", "registry:5000", "[::1]:5000", "10.0.0.5"]
+)
+def test_round3_registry_login_only_to_public_hosts(server: str) -> None:
+    assert refused("POST", "/auth", {"serveraddress": server}).status == 403
+
+
+@pytest.mark.parametrize(
+    ("body"),
+    [
+        {"Name": "n", "IPAM": {"Driver": "default", "Evil": 1}},
+        {"Name": "n", "IPAM": {"Config": [{"Subnet": "10.201.0.0/24", "Evil": 1}]}},
+    ],
+)
+def test_round3_ipam_fields_are_allow_listed(body: dict[str, Any]) -> None:
+    assert refused("POST", "/networks/create", body).status == 403
+
+
+def test_round3_log_config_fields_are_allow_listed() -> None:
+    host = {"LogConfig": {"Type": "json-file", "Config": {}, "Evil": 1}}
+    assert refused("POST", "/containers/create", {"Image": "x", "HostConfig": host}).status == 403

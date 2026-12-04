@@ -63,6 +63,9 @@ VOLUME_OPTIONS = keys("NoCopy", "Labels", "Subpath", "DriverConfig")
 IMAGE_OPTIONS = keys("Subpath")
 TMPFS_OPTIONS = keys("SizeBytes", "Mode", "Options")
 NETWORKING_CONFIG = keys("EndpointsConfig")
+LOG_CONFIG = keys("Type", "Config")
+IPAM = keys("Driver", "Config", "Options")
+IPAM_CONFIG = keys("Subnet", "IPRange", "Gateway", "AuxiliaryAddresses")
 ENDPOINT = keys(
     "IPAMConfig", "Links", "Aliases", "DriverOpts", "GwPriority", "NetworkID", "EndpointID",
     "Gateway", "IPAddress", "MacAddress", "IPPrefixLen", "IPv6Gateway", "GlobalIPv6Address",

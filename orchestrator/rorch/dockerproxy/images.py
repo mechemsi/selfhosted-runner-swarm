@@ -52,9 +52,20 @@ def public_registry(reference: str) -> bool:
     is an IP literal, localhost or a single label (a LAN host) is refused.
     """
     name = normalize(reference)
-    if name is None:
-        return False
-    host = name.split("/", 1)[0].rsplit(":", 1)[0].strip("[]")
+    return name is not None and public_host(name.split("/", 1)[0])
+
+
+def public_host(host: str) -> bool:
+    """A registry host name that is not an IP on the LAN, localhost or a single label.
+
+    ponytail: a name check only; DNS can still point a public-looking name at the LAN,
+    so the daemon's egress to the LAN must be blocked at the network layer as well.
+    """
+    host = host.lower()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
     try:
         return ipaddress.ip_address(host).is_global
     except ValueError:
