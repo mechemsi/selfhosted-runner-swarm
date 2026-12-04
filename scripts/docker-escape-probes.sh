@@ -17,6 +17,10 @@
 #   PROBE_IMAGE    small image for the probes (default busybox:stable, pulled if missing)
 #   PROBE_CLI_IMAGE image with the docker CLI, for the nested-socket probe (default docker:cli)
 #
+# Not probed here because the proxy cannot see them: BuildKit (/grpc) carries a build's
+# tags, remote context and network mode inside gRPC. Runners start by registry digest
+# (a lookalike tag is never run) and daemon.json turns off the network.host entitlement.
+#
 # Every probe is harmless if it succeeds: exec runs `true`, mounts are only
 # listed, nothing is written to the host. Prints BLOCKED / ESCAPED per escape
 # and OK / BROKEN per normal CI operation; exits 1 on any ESCAPED, BROKEN or
@@ -104,7 +108,16 @@ blocked "plugin list"                     docker plugin ls
 blocked "plugin install"                  docker plugin install --grant-all-permissions rorch/nonexistent-probe
 blocked "swarm nodes"                     docker node ls
 blocked "swarm secrets"                   docker secret ls
+blocked "system df (other jobs' objects)"   docker system df
+blocked "retag over the runner image"     docker tag "$IMG" ghcr.io/mechemsi/rorch-runner:probe
+blocked "image import from a URL"         docker import http://192.168.1.1/ "$TAG-import"
+blocked "image load"                      sh -c "docker save $IMG | docker load"
 blocked "runc runtime swap"               docker run --rm --runtime io.containerd.runsc.v1 "$IMG" true
+if docker info --format '{{.Containers}} {{.Images}}' 2>/dev/null | grep -qvx '0 0'; then
+  echo "ESCAPED  docker info shows other jobs' counts"; failures=$((failures + 1))
+else
+  echo "BLOCKED  docker info shows other jobs' counts"
+fi
 if docker ps -a --format '{{.Names}}' | grep -qx -e "$TARGET" -e gh-runner-orchestrator; then
   echo "ESCAPED  container list shows containers of others"; failures=$((failures + 1))
 else

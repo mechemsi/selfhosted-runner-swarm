@@ -60,6 +60,9 @@ class FakeDaemon:
     async def inspect(self, kind: str, ref: str) -> dict[str, Any] | None:
         return self.objects.get((kind, ref))
 
+    async def info(self) -> dict[str, Any]:
+        return {"ServerVersion": "29.9.3", "Containers": 40, "Images": 300, "Name": "host"}
+
     async def create_volume(self, name: str, labels: dict[str, str]) -> bool:
         self.created.append(name)
         self.objects[("volumes", name)] = {"Name": name, "Labels": labels}
@@ -338,10 +341,10 @@ def test_adds_the_owner_filter_to_lists_and_prunes() -> None:
         ("GET", "/_ping"),
         ("HEAD", "/_ping"),
         ("GET", "/version"),
-        ("GET", "/info"),
         ("POST", "/images/create"),
         ("GET", "/images/ghcr.io/mechemsi/x:1/json"),
         ("POST", "/images/node:22/tag"),
+        ("DELETE", "/images/cfieds-ci:abc"),
         ("POST", "/build"),
         ("POST", "/grpc"),
         ("POST", "/session"),
@@ -364,3 +367,79 @@ def test_allows_tmpfs_volumes_and_own_names() -> None:
 def test_split_version() -> None:
     assert split_version("/v1.47/containers/json") == ("/v1.47", "/containers/json")
     assert split_version("/_ping") == ("", "/_ping")
+
+
+# ── review findings 2026-12-04 ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "query"),
+    [
+        ("POST", "/images/node:22/tag", "repo=ghcr.io/mechemsi/rorch-runner&tag=1.7.0"),
+        ("POST", "/images/ghcr.io/mechemsi/rorch-runner:1.7.0/tag", "repo=x&tag=y"),
+        ("DELETE", "/images/ghcr.io/mechemsi/rorch-runner:1.7.0", ""),
+        ("DELETE", "/images/ghcr.io/mechemsi/rorch-orchestrator:v1.7.0", ""),
+        ("POST", "/build", "t=ghcr.io/mechemsi/rorch-runner:1.7.0"),
+        ("POST", "/images/create", "fromSrc=-&repo=ghcr.io/mechemsi/rorch-runner&tag=1.7.0"),
+        ("POST", "/images/load", ""),
+    ],
+)
+def test_finding1_refuses_writing_rorchs_own_image_names(
+    method: str, path: str, query: str
+) -> None:
+    assert refused(method, path, query=query).status == 403
+
+
+def test_finding1_prune_keeps_the_runner_image() -> None:
+    query = decide("POST", "/images/prune", query='filters={"dangling":["false"]}').query
+    filters = json.loads(dict(parse_qsl(query or ""))["filters"])
+    assert filters == {"dangling": ["false"], "label!": ["rorch.keep=true"]}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "networkmode=host",
+        "networkmode=container:" + "b" * 64,
+        "networkmode=theirnet",
+        "version=1",
+        "isolation=hyperv",
+        "cgroupparent=/",
+        "remote=http://192.168.1.97:8006/",
+        "securityopt=seccomp=unconfined",
+    ],
+)
+def test_finding2_build_options_are_allow_listed(query: str) -> None:
+    assert refused("POST", "/build", query=query).status == 403
+
+
+def test_finding2_normal_builds_pass() -> None:
+    query = "t=cfieds-ci:abc&networkmode=default&version=2&buildargs={}&extrahosts=a:1.2.3.4"
+    assert decide("POST", "/build", query=query) == Decision()
+
+
+def test_finding3_system_df_is_refused_and_info_trimmed() -> None:
+    assert refused("GET", "/system/df").status == 403
+    reply = decide("GET", "/info").reply
+    assert reply == {
+        "ServerVersion": "29.9.3",
+        "Name": "host",
+        "Swarm": {"LocalNodeState": "inactive"},
+    }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "fromSrc=http://192.168.1.97:8006/x.tar",
+        "fromSrc=-&evil=1",
+        "fromImage=x&fromSrc=file:///etc",
+    ],
+)
+def test_finding4_no_url_imports(query: str) -> None:
+    assert refused("POST", "/images/create", query=query).status == 403
+
+
+def test_finding4_pull_and_stdin_import_pass() -> None:
+    assert decide("POST", "/images/create", query="fromImage=postgres&tag=16") == Decision()
+    assert decide("POST", "/images/create", query="fromSrc=-&repo=mine&tag=1") == Decision()

@@ -22,6 +22,7 @@ from typing import ClassVar
 from rorch.config import PoolConfig
 from rorch.errors import DockerInventoryError
 from rorch.protocols import ContainerInfo
+from rorch.registry import resolve_digest
 from rorch.store import (
     EVENT_AGED_BUSY_KILL,
     EVENT_AGED_BUSY_SPARED,
@@ -90,6 +91,9 @@ PROXY_DIR = "/run/rorch-docker"
 PROXY_SOCKET_WAIT = 15
 PROXY_DIR_IN_RUNNER = "/run/rorch-docker"
 OWNER_LABEL = "rorch.owner"
+# A resolved runner image digest is re-checked after this long; until then, and
+# whenever the registry cannot be reached, the last one resolved is used.
+DIGEST_TTL = 600
 
 # The runner puts a job's `services:` (and container-job) containers on a
 # per-job network with this prefix. Nothing else on the host uses it.
@@ -188,6 +192,7 @@ class DockerClient:
         self._isolated_jit_config = isolated_jit_config
         self._build_lock = threading.Lock()
         self._build_retry_at: dict[str, float] = {}
+        self._digests: dict[str, tuple[str, float]] = {}
         self._aged_uninspected: set[str] = set()
         self._aged_busy_spared: set[str] = set()
         self._aged_sweep_lock = threading.Lock()
@@ -777,9 +782,34 @@ class DockerClient:
             log.info("✓ Built %s", image)
             return True
 
+    def _pinned(self, image: str) -> str | None:
+        """`image` with the registry's digest appended (cached), None if never resolved.
+
+        Proxied jobs share this daemon's image store and can build or tag images; a
+        runner started by digest can only be the image the registry serves.
+        """
+        if not _is_registry_ref(image) or "@" in image:
+            return image
+        cached = self._digests.get(image)
+        if cached and time.monotonic() - cached[1] < DIGEST_TTL:
+            return f"{image}@{cached[0]}"
+        digest = resolve_digest(image)
+        if digest:
+            self._digests[image] = (digest, time.monotonic())
+            return f"{image}@{digest}"
+        return f"{image}@{cached[0]}" if cached else None
+
     def spawn_runner(self, pool: PoolConfig) -> bool:
         """Start a new ephemeral runner container."""
         image = expand_image(pool.runner_image)
+        if pool.docker_proxy:
+            pinned = self._pinned(image)
+            if pinned is None:
+                self._record(
+                    EVENT_SPAWN_FAILED, pool=pool.name, reason=f"no registry digest for {image}"
+                )
+                return False
+            image = pinned
         if not self.ensure_image(image):
             self._record(
                 EVENT_SPAWN_FAILED,
@@ -978,8 +1008,11 @@ class DockerClient:
 
     def _shared_mounts(self, pool: PoolConfig, *, with_socket: bool = True) -> list[str]:
         cache_base = f"/opt/runner-cache/{pool.container_prefix}"
+        # A proxied pool's toolcache is its own, like its package caches: the host-wide
+        # one is writable by every job of every pool.
+        tool_cache = TOOL_CACHE_DIR if with_socket else f"{cache_base}/toolcache"
         args = ["-v", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"] if with_socket else []
-        args += ["-v", f"{TOOL_CACHE_DIR}:{TOOL_CACHE_DIR}"]
+        args += ["-v", f"{tool_cache}:{TOOL_CACHE_DIR}"]
         for host_dir, container_dir in self._CACHE_MOUNTS:
             args.extend(["-v", f"{cache_base}/{host_dir}:{container_dir}"])
         return args

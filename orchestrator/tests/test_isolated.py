@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from rorch import docker_client as docker_client_module
 from rorch.config import PoolConfig, fixed_fields, load_config, validation_errors
 from rorch.docker_client import JOB_STARTED_HOOK_PATH, DockerClient
 from rorch.github_client import GitHubClient
@@ -195,6 +196,8 @@ def test_proxied_runner_gets_its_own_socket_a_work_volume_and_no_pat(
 ) -> None:
     jit = Mock(return_value="jit-fixture")
     client, launch, capture = _proxied_client(monkeypatch, tmp_path, jit)
+    digest = "sha256:" + "e" * 64
+    monkeypatch.setattr(docker_client_module, "resolve_digest", Mock(return_value=digest))
 
     assert client.spawn_runner(proxied)
     args = launch.call_args.args[0]
@@ -207,6 +210,11 @@ def test_proxied_runner_gets_its_own_socket_a_work_volume_and_no_pat(
     assert "RORCH_JIT_CONFIG=jit-fixture" in args
     assert proxied.pat not in joined
     assert not any(arg.startswith("GITHUB_PAT=") for arg in args)
+    image = args[-1]
+    assert image.endswith(f"@{digest}")
+    cache = f"/opt/runner-cache/{proxied.container_prefix}/toolcache:/opt/hostedtoolcache"
+    assert cache in args
+    assert "/opt/hostedtoolcache:/opt/hostedtoolcache" not in args
     volume = capture.call_args.args[0]
     assert volume[:4] == ["volume", "create", "--label", f"rorch.owner={name}"]
     assert "o=size=2048m,uid=1000,gid=1000" in volume
@@ -247,3 +255,23 @@ pools:
     [loaded] = load_config(str(path))
     assert loaded.docker_proxy is True
     assert validation_errors([loaded]) == []
+
+
+def test_proxied_runner_does_not_start_from_an_unpinned_tag(
+    proxied: PoolConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client, launch, _ = _proxied_client(monkeypatch, tmp_path, Mock(return_value="jit"))
+    monkeypatch.setattr(docker_client_module, "resolve_digest", Mock(return_value=None))
+
+    assert not client.spawn_runner(proxied)
+    launch.assert_not_called()
+
+
+def test_pinned_digest_survives_a_registry_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = DockerClient()
+    resolve = Mock(side_effect=["sha256:" + "1" * 64, None])
+    monkeypatch.setattr(docker_client_module, "resolve_digest", resolve)
+    monkeypatch.setattr(docker_client_module, "DIGEST_TTL", 0)
+    first = client._pinned("ghcr.io/o/r:1")
+    assert first == "ghcr.io/o/r:1@sha256:" + "1" * 64
+    assert client._pinned("ghcr.io/o/r:1") == first

@@ -19,6 +19,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 
 from rorch.dockerproxy.policy import (
     Decision,
@@ -147,8 +148,14 @@ class Body:
 
 
 def error_response(status: int, message: str) -> bytes:
-    body = json.dumps({"message": message}).encode()
-    reason = {400: "Bad Request", 403: "Forbidden", 404: "Not Found"}.get(status, "Error")
+    return json_response(status, {"message": message})
+
+
+def json_response(status: int, data: dict[str, Any]) -> bytes:
+    body = json.dumps(data).encode()
+    reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found"}.get(
+        status, "Error"
+    )
     return (
         f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
@@ -242,6 +249,10 @@ class Proxy:
             check_path(bare)
             inspected = await body.read_all() if self.policy.needs_body(head.method, bare) else None
             decision = await self.policy.decide(Request(head.method, bare, query, inspected))
+            if decision.reply is not None:
+                writer.write(json_response(200, decision.reply))
+                await writer.drain()
+                return
         except RefusedError as refused:
             log.info("[%s] refused %s %s: %s", self.policy.runner.name, head.method, bare, refused)
             writer.write(error_response(refused.status, refused.message))

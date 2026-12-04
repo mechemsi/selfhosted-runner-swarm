@@ -24,6 +24,7 @@ runner container itself has (tool cache, pool caches) stay as they are.
 """
 
 import json
+import os
 import posixpath
 import re
 from collections.abc import Awaitable, Callable
@@ -99,6 +100,78 @@ CONTAINER_SUBPATHS = frozenset(
     }
 )
 VERSION_PREFIX = re.compile(r"^/v\d+\.\d+(?=/)")
+# Image names a job may not create, retag, import or delete: what rorch itself runs.
+# Runners also start by digest (docker_client), so a lookalike tag would not be used.
+PROTECTED_IMAGE_PREFIXES = tuple(
+    p.strip()
+    for p in os.environ.get(
+        "RORCH_PROXY_PROTECTED_IMAGES", "ghcr.io/mechemsi/rorch-,rorch-,gh-runner"
+    ).split(",")
+    if p.strip()
+)
+# Query keys a build may carry (deny by default). No remote (the daemon would fetch a
+# URL from the host's network), no isolation or cgroupparent; networkmode is checked.
+BUILD_QUERY_KEYS = frozenset(
+    {
+        "t",
+        "dockerfile",
+        "q",
+        "nocache",
+        "cachefrom",
+        "pull",
+        "rm",
+        "forcerm",
+        "memory",
+        "memswap",
+        "cpushares",
+        "cpusetcpus",
+        "cpuperiod",
+        "cpuquota",
+        "buildargs",
+        "shmsize",
+        "squash",
+        "labels",
+        "networkmode",
+        "platform",
+        "target",
+        "outputs",
+        "version",
+        "session",
+        "buildid",
+        "extrahosts",
+        "ulimits",
+    }
+)
+BUILD_NETWORK_MODES = frozenset({"", "default", "bridge", "none"})
+IMAGE_CREATE_KEYS = frozenset(
+    {"fromImage", "fromSrc", "repo", "tag", "message", "changes", "platform"}
+)
+# What `docker info` keeps: the daemon's shape, nothing about other jobs' objects.
+INFO_FIELDS = (
+    "ID",
+    "Name",
+    "ServerVersion",
+    "OperatingSystem",
+    "OSType",
+    "OSVersion",
+    "Architecture",
+    "KernelVersion",
+    "NCPU",
+    "MemTotal",
+    "Driver",
+    "DriverStatus",
+    "CgroupDriver",
+    "CgroupVersion",
+    "DefaultRuntime",
+    "SecurityOptions",
+    "IndexServerAddress",
+    "RegistryConfig",
+    "Experimental",
+    "LoggingDriver",
+    "DockerRootDir",
+    "Plugins",
+    "Warnings",
+)
 
 
 class RefusedError(Exception):
@@ -126,6 +199,8 @@ class Lookup(Protocol):
 
     async def create_volume(self, name: str, labels: dict[str, str]) -> bool: ...
 
+    async def info(self) -> dict[str, Any]: ...
+
 
 @dataclass
 class Request:
@@ -142,6 +217,8 @@ class Decision:
     path: str | None = None
     query: str | None = None
     body: bytes | None = None
+    # Answer the client with this JSON instead of forwarding the call.
+    reply: dict[str, Any] | None = None
 
 
 Handler = Callable[["Policy", Request, re.Match[str]], Awaitable[Decision]]
@@ -547,13 +624,70 @@ async def _exec_call(policy: Policy, request: Request, match: re.Match[str]) -> 
     return Decision()
 
 
+def _protected(image: str) -> bool:
+    name = image.removeprefix("docker.io/").removeprefix("library/")
+    return any(name.startswith(prefix) for prefix in PROTECTED_IMAGE_PREFIXES)
+
+
+def _query(request: Request, allowed: frozenset[str], what: str) -> list[tuple[str, str]]:
+    pairs = parse_qsl(request.query, keep_blank_values=True)
+    for key, _ in pairs:
+        if key not in allowed:
+            raise _refuse(f"{what} option {key}")
+    return pairs
+
+
 async def _build(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
-    for key, value in parse_qsl(request.query, keep_blank_values=True):
-        if key == "networkmode" and value == "host":
-            raise _refuse("build networkmode host")
-        if key == "cgroupparent" and value:
-            raise _refuse("build cgroupparent")
+    for key, value in _query(request, BUILD_QUERY_KEYS, "build"):
+        if key == "networkmode" and value not in BUILD_NETWORK_MODES:
+            raise _refuse(f"build networkmode {value}")
+        if key == "version" and value != "2":
+            raise _refuse("the legacy builder (version 1)")
+        if key == "t" and _protected(value):
+            raise _refuse(f"build tag {value}")
     return Decision()
+
+
+async def _image_create(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    pairs = _query(request, IMAGE_CREATE_KEYS, "image create")
+    values = dict(pairs)
+    if "fromSrc" in values and values["fromSrc"] != "-":
+        raise _refuse("image import from a URL")
+    if "fromSrc" in values and _protected(values.get("repo", "")):
+        raise _refuse(f"image import as {values.get('repo')}")
+    return Decision()
+
+
+async def _image_tag(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    repo = dict(parse_qsl(request.query, keep_blank_values=True)).get("repo", "")
+    if _protected(repo) or _protected(match.group("name")):
+        raise _refuse(f"retagging {match.group('name')} as {repo}")
+    return Decision()
+
+
+async def _image_delete(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    if _protected(match.group("name")):
+        raise _refuse(f"deleting {match.group('name')}")
+    return Decision()
+
+
+async def _image_prune(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    """Prune, but never what rorch marks to keep (the runner image)."""
+    rest = [(k, v) for k, v in parse_qsl(request.query, keep_blank_values=True) if k != "filters"]
+    filters: dict[str, list[str]] = {}
+    for key, value in parse_qsl(request.query, keep_blank_values=True):
+        if key == "filters":
+            for name, values in _parse_filters(value).items():
+                filters.setdefault(name, []).extend(values)
+    filters.setdefault("label!", []).append("rorch.keep=true")
+    return Decision(query=urlencode([*rest, ("filters", json.dumps(filters))]))
+
+
+async def _info(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
+    info = await policy.lookup.info()
+    trimmed = {key: info[key] for key in INFO_FIELDS if key in info}
+    trimmed["Swarm"] = {"LocalNodeState": "inactive"}
+    return Decision(reply=trimmed)
 
 
 async def _create_network(policy: Policy, request: Request, match: re.Match[str]) -> Decision:
@@ -624,7 +758,8 @@ def _route(methods: str, pattern: str, handler: Handler, needs_body: BodyRule = 
 
 ROUTES: tuple[Route, ...] = (
     _route("GET HEAD", r"/_ping", _pass),
-    _route("GET", r"/(version|info|system/df)", _pass),
+    _route("GET", r"/version", _pass),
+    _route("GET", r"/info", _info),
     _route("GET", r"/events", _owner_filtered),
     _route("POST", r"/auth", _pass),
     # containers
@@ -639,12 +774,14 @@ ROUTES: tuple[Route, ...] = (
     ),
     _route("POST", r"/commit", _commit),
     _route("GET POST", r"/exec/(?P<id>[0-9a-f]{64})/(start|resize|json)", _exec_call),
-    # images and builds: a shared cache, not an escape (see the README's residual risks)
+    # images and builds: a shared cache (README), but rorch's own names are off limits
     _route("GET", r"/images/(json|search|get)", _pass),
-    _route("POST", r"/images/(create|load|prune)", _pass),
+    _route("POST", r"/images/create", _image_create),
+    _route("POST", r"/images/prune", _image_prune),
     _route("GET", rf"/images/{IMAGE}/(json|history|get)", _pass),
-    _route("POST", rf"/images/{IMAGE}/(push|tag)", _pass),
-    _route("DELETE", rf"/images/{IMAGE}", _pass),
+    _route("POST", rf"/images/{IMAGE}/push", _pass),
+    _route("POST", rf"/images/(?P<name>{IMAGE})/tag", _image_tag),
+    _route("DELETE", rf"/images/(?P<name>{IMAGE})", _image_delete),
     _route("GET", rf"/distribution/{IMAGE}/json", _pass),
     _route("POST", r"/build", _build),
     _route("POST", r"/build/(prune|cancel)", _pass),

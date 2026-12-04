@@ -81,6 +81,13 @@ class Daemon:
         status, _ = await self.request("POST", "/volumes/create", {"Name": name, "Labels": labels})
         return status == 201
 
+    async def info(self) -> dict[str, Any]:
+        status, content = await self.request("GET", "/info")
+        if status != 200:
+            raise RefusedError(502, f"rorch docker proxy: daemon answered {status} to /info")
+        data = json.loads(content)
+        return data if isinstance(data, dict) else {}
+
     async def owned_ids(self, kind: str, owner: str) -> list[str]:
         """IDs (names for volumes) of everything carrying `owner`'s label."""
         filters = urlencode({"filters": json.dumps({"label": [f"{OWNER_LABEL}={owner}"]})})
