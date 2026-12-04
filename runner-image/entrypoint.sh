@@ -64,40 +64,59 @@ cache_key=$(sha256sum <<< "$node_revision")
 readonly TOOLCACHE="/opt/hostedtoolcache/.rorch-${cache_key%% *}"
 export RUNNER_TOOL_CACHE="$TOOLCACHE" AGENT_TOOLSDIRECTORY="$TOOLCACHE"
 
+# Resolve one directory at a time and keep it as the working directory so
+# replacing a parent path after the check cannot redirect the cleanup.
+enter_cache_directory() {
+    local expected="$PWD/$1"
+    if [[ -L "./$1" ]] || ! sudo mkdir -p -- "./$1" ||
+        ! cd -P -- "./$1" || [[ "$(/bin/pwd -P)" != "$expected" ]]; then
+        echo "ERROR: Unsafe toolcache directory: $expected" >&2
+        return 1
+    fi
+}
+
+warm_cache_version() (
+    local tool="$1" version_dir="$2" version revision
+    version=$(basename "$version_dir")
+    revision="${version_dir}x64/.rorch-revision"
+    enter_cache_directory "$version"
+    if [[ ! -L x64 && ! -L x64.complete && -f x64.complete ]] &&
+        { [[ ! -f "$revision" ]] || cmp -s "$revision" x64/.rorch-revision; }; then
+        return 0
+    fi
+    echo "==> Warming toolcache: $tool $version"
+    sudo rm -f -- x64.complete
+    sudo rm -rf -- x64
+    sudo cp -aT -- "${version_dir}x64" x64
+    sudo chown -hR runner:runner -- .
+    touch x64.complete
+)
+
 # Serialize startups for this revision and publish completion after the copy.
-sudo mkdir -p "$TOOLCACHE"
 (
+    cd -P -e -- /opt
+    enter_cache_directory hostedtoolcache
+    enter_cache_directory "${TOOLCACHE##*/}"
+    exec 9<.
     flock -x 9
     for tool_dir in "$STAGING"/*/; do
-        tool=$(basename "$tool_dir")
-        for version_dir in "$tool_dir"/*/; do
-            version=$(basename "$version_dir")
-            dest="$TOOLCACHE/$tool/$version"
-            marker="$dest/x64.complete"
-            revision="${version_dir}x64/.rorch-revision"
-            if [[ -f "$marker" ]] &&
-                { [[ ! -f "$revision" ]] || cmp -s "$revision" "$dest/x64/.rorch-revision"; }; then
-                continue
-            fi
-            echo "==> Warming toolcache: $tool $version"
-            sudo mkdir -p "$dest"
-            sudo rm -f "$marker"
-            sudo rm -rf "$dest/x64"
-            sudo cp -a "${version_dir}x64" "$dest/"
-            sudo chown -R runner:runner "$dest"
-            touch "$marker"
-        done
+        (
+            tool=$(basename "$tool_dir")
+            enter_cache_directory "$tool"
+            for version_dir in "$tool_dir"/*/; do
+                warm_cache_version "$tool" "$version_dir"
+            done
+        )
     done
-) 9<"$TOOLCACHE"
 
-# ── Let jobs install into the toolcache ──────────────────────────────────────
-# Docker creates the bind-mount dir as root, and the warm step above creates
-# tool dirs (node/, Python/) as root too, so setup-* could not add a version the
-# image did not stage. Non-recursive: version dirs are already the runner's.
-sudo chown runner:runner "$TOOLCACHE"
-for tool_dir in "$TOOLCACHE"/*/; do
-    [ -d "$tool_dir" ] && [ ! -O "$tool_dir" ] && sudo chown runner:runner "$tool_dir"
-done
+    # Setup actions need to be able to add tools and versions.
+    sudo chown runner:runner -- .
+    for tool_dir in ./*; do
+        if [[ ! -L "$tool_dir" && -d "$tool_dir" && ! -O "$tool_dir" ]]; then
+            sudo chown -h runner:runner -- "$tool_dir"
+        fi
+    done
+)
 
 RUNNER_LABELS="${RUNNER_LABELS:-self-hosted,linux,x64,docker}"
 RUNNER_GROUP="${RUNNER_GROUP:-Default}"

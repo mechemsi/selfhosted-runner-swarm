@@ -83,4 +83,27 @@ mv "${staged}.original" "${staged}"
 test "$(cat toolcache-root)" = "${cache_root}"
 test -f "${cached}/current-only"
 test "$(cross_spawn "${other_cached}")" = "${stock}"
+
+# Reject linked cache parents before touching either revision.
+assert_link_rejected() {
+    local path="$1" target="$2" startup_log
+    mv "${path}" "${path}.original"
+    ln -s "${target}" "${path}"
+    if startup_log=$(/entrypoint.sh 2>&1); then
+        echo "Startup accepted a symlink at ${path}"
+        return 1
+    fi
+    printf '%s\n' "${startup_log}"
+    grep -Fxq "ERROR: Unsafe toolcache directory: ${path}" <<< "${startup_log}"
+    test -f "${other_cached}.complete"
+    test "$(cross_spawn "${other_cached}")" = "${stock}"
+    unlink "${path}"
+    mv "${path}.original" "${path}"
+}
+
+assert_link_rejected "${cache_root}" "${other_root}"
+assert_link_rejected "${cache_root}/node" "${other_root}/node"
+assert_link_rejected "${cached%/x64}" "${other_cached%/x64}"
+/entrypoint.sh
+test -f "${cached}/current-only"
 EOF
