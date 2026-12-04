@@ -108,6 +108,7 @@ BUILD_NETWORK_MODES = frozenset({"", "default", "bridge", "none"})
 INFO_FIELDS = (
     "ID",
     "Name",
+    "SystemTime",  # compose reads it before subscribing to events
     "ServerVersion",
     "OperatingSystem",
     "OSType",
@@ -140,7 +141,8 @@ class Runner:
     socket_host_path: str
     work_volume: str = ""
     image: str = ""
-    host_binds: frozenset[str] = frozenset()
+    # (path in the runner, host path) of each bind the runner container has.
+    host_binds: frozenset[tuple[str, str]] = frozenset()
 
 
 KEEP_LABEL = "rorch.keep"
@@ -525,8 +527,10 @@ class Policy:
                 "ReadOnly": True,
                 "ImageOptions": {"Subpath": path.lstrip("/")},
             }
-        if path in runner.host_binds:
-            return path
+        # The runner names its own paths (where its binds land); the daemon needs the host's.
+        for runner_path, host_path in runner.host_binds:
+            if path == runner_path:
+                return host_path
         raise _refuse(f"bind mount of {source}")
 
     async def check_networking(self, body: dict[str, Any]) -> None:

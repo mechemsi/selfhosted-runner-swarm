@@ -44,20 +44,20 @@ def runner_from_inspect(name: str, socket_path: str, info: dict[str, Any]) -> Ru
     labels = (info.get("Config") or {}).get("Labels") or {}
     if OWNER_LABEL in labels:
         return None
-    work_volume, host_binds = "", set()
+    work_volume, host_binds = "", {}
     for mount in info.get("Mounts") or []:
         if mount.get("Type") == "volume" and mount.get("Destination") == WORK_DIR:
             work_volume = str(mount.get("Name", ""))
         elif mount.get("Type") == "bind":
             source = str(mount.get("Source", ""))
             if not source.startswith(PROXY_DIR + "/") and source not in HOST_DOCKER_SOCKETS:
-                host_binds.add(source)
+                host_binds[str(mount.get("Destination", ""))] = source
     return Runner(
         name=name,
         socket_host_path=socket_path,
         work_volume=work_volume,
         image=str(info.get("Image", "")),
-        host_binds=frozenset(host_binds),
+        host_binds=frozenset(host_binds.items()),
     )
 
 

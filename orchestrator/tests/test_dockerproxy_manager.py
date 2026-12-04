@@ -32,7 +32,7 @@ def test_learns_what_the_runner_container_itself_mounts() -> None:
     assert runner is not None
     assert runner.work_volume == f"rorch-work-{NAME}"
     assert runner.image == "sha256:abc"
-    assert runner.host_binds == frozenset({"/opt/hostedtoolcache"})
+    assert runner.host_binds == frozenset({("/opt/hostedtoolcache", "/opt/hostedtoolcache")})
 
 
 def test_a_job_container_wearing_a_runner_name_is_not_a_runner() -> None:

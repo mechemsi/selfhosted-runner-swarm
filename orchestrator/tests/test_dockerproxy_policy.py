@@ -28,7 +28,12 @@ RUNNER = Runner(
     socket_host_path=SOCKET,
     work_volume=f"rorch-work-{ME}",
     image="sha256:" + "1" * 64,
-    host_binds=frozenset({"/opt/hostedtoolcache", "/opt/runner-cache/ci/npm"}),
+    host_binds=frozenset(
+        {
+            ("/opt/hostedtoolcache", "/opt/runner-cache/ci/toolcache"),
+            ("/home/runner/.npm", "/opt/runner-cache/ci/npm"),
+        }
+    ),
 )
 MINE_ID = "a" * 64
 THEIRS_ID = "b" * 64
@@ -94,7 +99,13 @@ class FakeDaemon:
         return IMAGES[image_id] if image_id else None
 
     async def info(self) -> dict[str, Any]:
-        return {"ServerVersion": "29.9.3", "Containers": 40, "Images": 300, "Name": "host"}
+        return {
+            "ServerVersion": "29.9.3",
+            "Containers": 40,
+            "Images": 300,
+            "Name": "host",
+            "SystemTime": "2026-12-04T09:41:45.75Z",
+        }
 
     async def create_volume(self, name: str, labels: dict[str, str]) -> bool:
         self.created.append(name)
@@ -156,6 +167,7 @@ def create(host: dict[str, Any], **extra: Any) -> dict[str, Any]:
         {"Binds": ["/var/lib/docker:/x"]},
         {"Binds": ["/opt/hostedtoolcache/../gh-runner:/x"]},
         {"Binds": ["/opt/hostedtoolcache/node:/x"]},
+        {"Binds": ["/opt/runner-cache/ci/toolcache:/x"]},
         {"Binds": [f"/run/rorch-docker/{OTHER}/docker.sock:/var/run/docker.sock"]},
         {"Binds": ["/home/runner/actions-runner/_work:/w:rshared"]},
         {"Binds": ["theirvol:/data"]},
@@ -297,7 +309,7 @@ def test_maps_the_runner_paths_github_mounts_into_container_jobs() -> None:
     host = body["HostConfig"]
     assert host["Binds"] == [
         f"{SOCKET}:/var/run/docker.sock",
-        "/opt/hostedtoolcache:/__t",
+        "/opt/runner-cache/ci/toolcache:/__t",
         "cachevol:/cache",
     ]
     work_mount, temp_mount, externals = host["Mounts"]
@@ -461,6 +473,7 @@ def test_finding3_system_df_is_refused_and_info_trimmed() -> None:
     assert reply == {
         "ServerVersion": "29.9.3",
         "Name": "host",
+        "SystemTime": "2026-12-04T09:41:45.75Z",
         "Swarm": {"LocalNodeState": "inactive"},
     }
 
