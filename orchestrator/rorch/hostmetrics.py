@@ -7,10 +7,23 @@ Read from /proc and /sys inside the orchestrator container. In an LXC without lx
 load and memory are the physical host's, which is what peers need to compare.
 """
 
+import json
+import logging
 import math
 import os
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+# Set (to 1) when the orchestrator runs on another host than its runners and reaches
+# their Docker daemon over TCP (DOCKER_HOST). Cores and memory then come from that
+# daemon's /info, which jobs cannot change. Load and temperature are not read: any
+# source on the runner host is within the jobs' reach, so a remote host reports no load
+# (federation splits by cores, queued jobs and max_runners) and an unknown temperature.
+METRICS_FROM_DOCKER_ENV = "RORCH_METRICS_FROM_DOCKER"
+MAX_CORES = 1024
 
 # hwmon chip name -> the label of its package/die sensor. First match wins.
 CPU_SENSORS = (("k10temp", "Tctl"), ("zenpower", "Tdie"), ("coretemp", "Package id 0"))
@@ -39,6 +52,12 @@ class HostMetrics:
 
 
 def read(root: str = "/") -> HostMetrics:
+    if os.environ.get(METRICS_FROM_DOCKER_ENV, "").strip() in {"1", "true", "yes"}:
+        remote = read_docker_info()
+        if remote is not None:
+            return remote
+        log.warning("Docker /info of the runner host unreadable; reporting no spare cores")
+        return SAFE_METRICS
     base = Path(root)
     return HostMetrics(
         cores=_cores(),
@@ -99,3 +118,35 @@ def _text(path: Path) -> str:
         return path.read_text().strip()
     except OSError:
         return ""
+
+
+# Used when the runner host's /info cannot be read: no spare cores, never "hot".
+SAFE_METRICS = HostMetrics(
+    cores=1, cpu_count=1, load1=1.0, mem_total_mb=0, mem_available_mb=0, temp_c=None
+)
+
+
+def read_docker_info(timeout: float = 10) -> HostMetrics | None:
+    """Cores and memory of the Docker host DOCKER_HOST points at; no load or temperature."""
+    try:
+        done = subprocess.run(
+            ["docker", "info", "--format", "{{json .}}"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        info = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return parse_docker_info(info)
+
+
+def parse_docker_info(info: object) -> HostMetrics | None:
+    if not isinstance(info, dict):
+        return None
+    cores, memory = info.get("NCPU"), info.get("MemTotal")
+    if type(cores) is not int or type(memory) is not int:
+        return None
+    if not 1 <= cores <= MAX_CORES or not 0 <= memory <= 1 << 50:
+        return None
+    return HostMetrics(cores, cores, 0.0, memory // 1024**2, 0, None)

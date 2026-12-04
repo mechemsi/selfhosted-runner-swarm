@@ -102,6 +102,14 @@ class PoolConfig:
     # isolated pools only (validation_errors), since any job with the host socket
     # could read another container's environment. config.yml only.
     isolated: bool = False
+    # A GitHub pool with `jit: true` keeps the host Docker socket and caches, but its
+    # runners get no PAT: rorch registers each one just in time and passes only the
+    # one-job config, as for isolated pools. On its own this does NOT protect the token:
+    # any job with the socket can read the orchestrator's environment if the orchestrator
+    # runs on that Docker daemon. It protects the PAT only together with an orchestrator
+    # on another host, driving this daemon over mutual TLS. config.yml only (also under
+    # `defaults:`).
+    jit: bool = False
     main_workflow: str = ""
     main_runner_group_id: int = 0
     main_actions_policy_id: int = 0
@@ -109,6 +117,11 @@ class PoolConfig:
     @property
     def is_main_trusted(self) -> bool:
         return bool(self.main_workflow or self.main_runner_group_id or self.main_actions_policy_id)
+
+    @property
+    def uses_jit_config(self) -> bool:
+        """The runner gets a one-job JIT config from the orchestrator instead of a PAT."""
+        return self.isolated is True or self.jit is True
 
     @property
     def is_gitea(self) -> bool:
@@ -374,6 +387,7 @@ def _load_from_yaml(path: str) -> list[PoolConfig]:
                 exclude_repos=_as_csv(p.get("exclude_repos", defaults.get("exclude_repos", ""))),
                 job_started_hook=str(p.get("job_started_hook", "")).strip(),
                 isolated=p.get("isolated", False),
+                jit=p.get("jit", defaults.get("jit", False)),
                 provider=provider,
                 base_url=str(p.get("base_url", "")).strip().rstrip("/"),
                 main_workflow=p.get("main_workflow", ""),
@@ -469,6 +483,7 @@ def validation_errors(pools: list[PoolConfig]) -> list[str]:
             errors.append(f"Pool '{p.name}': job_started_hook must be an absolute host path")
         errors.extend(_main_trusted_errors(p))
         errors.extend(_isolated_errors(p))
+        errors.extend(_jit_errors(p))
     return errors
 
 
@@ -499,6 +514,19 @@ def _isolated_errors(pool: PoolConfig) -> list[str]:
     if pool.network_mode != "bridge":
         errors.append(f"{prefix} isolated pools require network_mode: bridge")
     return errors
+
+
+def _jit_errors(pool: PoolConfig) -> list[str]:
+    if pool.jit is False:
+        return []
+    prefix = f"Pool '{pool.name}':"
+    if pool.jit is not True:
+        return [f"{prefix} jit must be true or false"]
+    if pool.is_gitea:
+        return [f"{prefix} jit needs GitHub: Gitea has no just-in-time runner registration"]
+    if pool.is_main_trusted:
+        return [f"{prefix} main-trusted runners always register just in time; drop jit"]
+    return []
 
 
 def _main_trusted_errors(pool: PoolConfig) -> list[str]:
@@ -551,6 +579,13 @@ def validation_warnings(pools: list[PoolConfig]) -> list[str]:
                     f"which also matches pool '{other.name}'. It would count and reap that "
                     f"pool's runners as its own; rename one of them."
                 )
+        if any(o.jit is True for o in pools) and _gets_pat(p):
+            warnings.append(
+                f"Pool '{p.name}' still hands GITHUB_PAT to its runners while other pools on "
+                f"this host use jit. Any job with the host Docker socket can read that PAT "
+                f"with `docker inspect`; set jit: true on it too (and run the orchestrator off "
+                f"the runners' Docker host, or jit protects nothing)."
+            )
         tmpfs = parse_size(p.effective_work_tmpfs_size) if p.work_tmpfs_enabled else None
         memory = parse_size(p.memory_limit)
         if tmpfs and memory and tmpfs >= memory:
@@ -560,6 +595,10 @@ def validation_warnings(pools: list[PoolConfig]) -> list[str]:
                 f"so a job that fills its workspace gets OOM-killed instead of a disk-full error."
             )
     return warnings
+
+
+def _gets_pat(pool: PoolConfig) -> bool:
+    return not (pool.is_gitea or pool.is_main_trusted or pool.uses_jit_config)
 
 
 def validate_pools(pools: list[PoolConfig]) -> None:

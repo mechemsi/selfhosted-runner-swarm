@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from rorch import hostmetrics
 from rorch.hostmetrics import HostMetrics
 
@@ -62,3 +64,45 @@ def test_free_cores_and_hot() -> None:
     overloaded = HostMetrics(6, 16, 40.0, 1, 1, 50.0)
     assert overloaded.free_cores == 0
     assert overloaded.as_dict()["free_cores"] == 0
+
+
+def test_docker_info_gives_cores_and_memory_without_load_or_temperature() -> None:
+    metrics = hostmetrics.parse_docker_info({"NCPU": 6, "MemTotal": 24 * 1024**3, "x": 1})
+    assert metrics is not None
+    assert (metrics.cores, metrics.cpu_count, metrics.load1) == (6, 6, 0.0)
+    assert metrics.mem_total_mb == 24 * 1024
+    assert metrics.temp_c is None
+    assert metrics.free_cores == 6
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        None,
+        [],
+        {},
+        {"NCPU": 0, "MemTotal": 1},
+        {"NCPU": 5000, "MemTotal": 1},
+        {"NCPU": 6.5, "MemTotal": 1},
+        {"NCPU": True, "MemTotal": 1},
+        {"NCPU": 6, "MemTotal": -1},
+    ],
+)
+def test_docker_info_rejects_implausible_values(info: object) -> None:
+    assert hostmetrics.parse_docker_info(info) is None
+
+
+def test_unreadable_docker_info_gives_no_spare_cores(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(hostmetrics.METRICS_FROM_DOCKER_ENV, "1")
+    monkeypatch.setattr(hostmetrics, "read_docker_info", lambda: None)
+    metrics = hostmetrics.read()
+    assert metrics == hostmetrics.SAFE_METRICS
+    assert metrics.free_cores == 0
+    assert not metrics.is_hot(85)
+
+
+def test_docker_info_is_used_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    remote = hostmetrics.parse_docker_info({"NCPU": 10, "MemTotal": 1024**3})
+    monkeypatch.setenv(hostmetrics.METRICS_FROM_DOCKER_ENV, "1")
+    monkeypatch.setattr(hostmetrics, "read_docker_info", lambda: remote)
+    assert hostmetrics.read() == remote

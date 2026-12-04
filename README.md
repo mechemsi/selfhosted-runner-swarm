@@ -586,6 +586,39 @@ any directory a job can write. It is `config.yml` only, not a dashboard tunable.
 Jobs on the ordinary pool must then ask for a label the gated runner lacks (e.g. `docker`):
 `[self-hosted, linux]` alone also matches the gated runner, whose hook would fail the job.
 
+### JIT registration on ordinary pools (`jit: true`)
+
+By default an ordinary runner gets `GITHUB_PAT` in its environment and registers itself. Every
+job on that Docker host can read it with `docker inspect`. With `jit: true` (per pool, or under
+`defaults:`) the orchestrator registers each runner just in time (`generate-jitconfig`, every
+label sent) and the runner gets only that one-job config. The socket, caches and toolcache stay
+as they are, so jobs work unchanged.
+
+**On its own, jit does not protect the token.** A job with the socket can `docker inspect` the
+orchestrator's container and read every PAT in its environment, or start a container that
+mounts the host's `/` and read `.env`. jit only helps when the orchestrator does not run on the
+runners' Docker daemon: run it on another host and point it at the runner host's daemon over
+mutual TLS (`DOCKER_HOST=tcp://<runner-host>:2376`, `DOCKER_TLS_VERIFY=1`, client certificate on
+the orchestrator host only, the daemon's TCP port open to that one address). Then no PAT exists
+on the runner host and each runner holds one one-job config. A job can still read sibling
+runners and their one-job configs through the local socket.
+
+With the orchestrator on another host, set `RORCH_METRICS_FROM_DOCKER=1`: federation then takes
+the runner host's cores and memory from its Docker daemon's `/info` (jobs cannot change those)
+instead of the orchestrator host's `/proc`. Load and CPU temperature are not reported for such a
+host, because every source on the runner host is within the jobs' reach: it shows no load and an
+unknown temperature, and federation splits by cores, queued jobs and `max_runners`. If `/info`
+cannot be read, the host reports no spare cores.
+
+`jit` is GitHub-only (Gitea has no JIT registration), and config.yml-only: the dashboard cannot
+turn it off, and once any pool on a host uses it, pools created through the API get it too. A
+host that mixes jit and PAT pools logs a warning.
+
+```yaml
+defaults:
+  jit: true
+```
+
 ### Isolated pools: deploy runners on a host of their own
 
 A gated pool still shares the host with every other pool: its runners get the host Docker

@@ -159,11 +159,15 @@ class ConfigResolver:
                 continue
             pools.append(self._apply(base, entry["data"]))
 
-        # A main-only host cannot run UI-created pools with the host socket.
+        # A main-only host cannot run UI-created pools with the host socket. On a host
+        # that uses jit, an API-created pool must not bring a PAT runner back either.
+        force_jit = any(pool.jit is True for pool in self._base_pools)
         for name, entry in overrides.items():
             if self.main_only or entry["origin"] != "ui" or entry["disabled"]:
                 continue
             created = self._build_ui_pool(name, entry["data"])
+            if created is not None and force_jit and not created.is_gitea:
+                created = replace(created, jit=True)
             if created is not None:
                 pools.append(created)
 
