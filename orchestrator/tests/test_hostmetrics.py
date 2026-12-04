@@ -66,71 +66,43 @@ def test_free_cores_and_hot() -> None:
     assert overloaded.as_dict()["free_cores"] == 0
 
 
-def test_parse_remote_reads_the_runner_hosts_metrics() -> None:
-    parse_remote = hostmetrics.parse_remote
-
-    metrics = parse_remote(
-        "cores 6\ncpus 16\nload 3.5\nmem MemTotal:       65536000 kB\n"
-        "mem MemAvailable:   32768000 kB\ntemp acpitz|temp1|30000\n"
-        "temp k10temp|Tctl|71250\ntemp k10temp|Tccd1|60000\n"
-    )
+def test_docker_info_gives_cores_and_memory_without_load_or_temperature() -> None:
+    metrics = hostmetrics.parse_docker_info({"NCPU": 6, "MemTotal": 24 * 1024**3, "x": 1})
     assert metrics is not None
-    assert (metrics.cores, metrics.cpu_count, metrics.load1) == (6, 16, 3.5)
-    assert (metrics.mem_total_mb, metrics.mem_available_mb) == (64000, 32000)
-    assert metrics.temp_c == 71.25
-
-
-def test_parse_remote_rejects_incomplete_output() -> None:
-    parse_remote = hostmetrics.parse_remote
-
-    assert parse_remote("cores 6\n") is None
-    assert parse_remote("") is None
+    assert (metrics.cores, metrics.cpu_count, metrics.load1) == (6, 6, 0.0)
+    assert metrics.mem_total_mb == 24 * 1024
+    assert metrics.temp_c is None
+    assert metrics.free_cores == 6
 
 
 @pytest.mark.parametrize(
-    "text",
+    "info",
     [
-        "cores 6\ncpus 16\nload nan\n",
-        "cores 6\ncpus 16\nload inf\n",
-        "cores 6\ncpus 16\nload -1\n",
-        "cores 100000\ncpus 100000\nload 1\n",
-        "cores 32\ncpus 16\nload 1\n",
-        "cores 0\ncpus 16\nload 1\n",
-        "cores 6\ncpus 16\nload 1\nmem MemTotal: 10 kB\nmem MemAvailable: 99999999 kB\n",
-        "cores 6\ncpus 16\nload 1\ntemp k10temp|Tctl|999000\n",
-        "cores 6\ncpus 16\nload 1\n" + "x" * (70 * 1024),
+        None,
+        [],
+        {},
+        {"NCPU": 0, "MemTotal": 1},
+        {"NCPU": 5000, "MemTotal": 1},
+        {"NCPU": 6.5, "MemTotal": 1},
+        {"NCPU": True, "MemTotal": 1},
+        {"NCPU": 6, "MemTotal": -1},
     ],
 )
-def test_parse_remote_rejects_spoofed_values(text: str) -> None:
-    assert hostmetrics.parse_remote(text) is None
+def test_docker_info_rejects_implausible_values(info: object) -> None:
+    assert hostmetrics.parse_docker_info(info) is None
 
 
-def test_unreadable_remote_metrics_give_no_spare_cores(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(hostmetrics.METRICS_CONTAINER_ENV, "a" * 64)
-    monkeypatch.setattr(hostmetrics, "read_remote", lambda _name, _image: None)
+def test_unreadable_docker_info_gives_no_spare_cores(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(hostmetrics.METRICS_FROM_DOCKER_ENV, "1")
+    monkeypatch.setattr(hostmetrics, "read_docker_info", lambda: None)
     metrics = hostmetrics.read()
     assert metrics == hostmetrics.SAFE_METRICS
     assert metrics.free_cores == 0
     assert not metrics.is_hot(85)
 
 
-def test_remote_reader_requires_a_pinned_container_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setattr(hostmetrics, "_run", lambda args, _t: calls.append(args) or "")
-    assert hostmetrics.read_remote("rorch-metrics") is None
-    assert hostmetrics.read_remote("a" * 64, "latest") is None
-    assert calls == []
-
-
-def test_remote_reader_refuses_a_container_with_another_image(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[list[str]] = []
-
-    def run(args: list[str], _timeout: float) -> str:
-        calls.append(args)
-        return "sha256:" + "b" * 64 + "\n"
-
-    monkeypatch.setattr(hostmetrics, "_run", run)
-    assert hostmetrics.read_remote("a" * 64, "sha256:" + "c" * 64) is None
-    assert [c[1] for c in calls] == ["inspect"]
+def test_docker_info_is_used_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    remote = hostmetrics.parse_docker_info({"NCPU": 10, "MemTotal": 1024**3})
+    monkeypatch.setenv(hostmetrics.METRICS_FROM_DOCKER_ENV, "1")
+    monkeypatch.setattr(hostmetrics, "read_docker_info", lambda: remote)
+    assert hostmetrics.read() == remote

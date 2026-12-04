@@ -7,41 +7,23 @@ Read from /proc and /sys inside the orchestrator container. In an LXC without lx
 load and memory are the physical host's, which is what peers need to compare.
 """
 
+import json
 import logging
 import math
 import os
-import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-# Set when the orchestrator runs on another host than its runners (Docker over TCP):
-# the full ID of a small long-running container on the runner host, read with
-# `docker exec`, so peers compare the runner host's cores, load and temperature, not the
-# orchestrator's. Jobs share that Docker daemon, so they can stop, pause or exec into the
-# container: everything read from it is untrusted. It is pinned by container ID (a job
-# cannot swap in another container under the same ID) and, with RORCH_METRICS_IMAGE, by
-# image ID; output is capped and range-checked, and anything odd gives SAFE_METRICS.
-METRICS_CONTAINER_ENV = "RORCH_METRICS_CONTAINER"
-METRICS_IMAGE_ENV = "RORCH_METRICS_IMAGE"
+# Set (to 1) when the orchestrator runs on another host than its runners and reaches
+# their Docker daemon over TCP (DOCKER_HOST). Cores and memory then come from that
+# daemon's /info, which jobs cannot change. Load and temperature are not read: any
+# source on the runner host is within the jobs' reach, so a remote host reports no load
+# (federation splits by cores, queued jobs and max_runners) and an unknown temperature.
+METRICS_FROM_DOCKER_ENV = "RORCH_METRICS_FROM_DOCKER"
 MAX_CORES = 1024
-MAX_REMOTE_BYTES = 64 * 1024
-_CONTAINER_ID_RE = re.compile(r"[0-9a-f]{64}")
-_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
-_REMOTE_SCRIPT = r"""
-echo "cores $(nproc)"
-echo "cpus $(getconf _NPROCESSORS_CONF)"
-echo "load $(cut -d' ' -f1 /proc/loadavg)"
-grep -E '^(MemTotal|MemAvailable):' /proc/meminfo | sed 's/^/mem /'
-for c in /sys/class/hwmon/hwmon*; do
-  n=$(cat "$c/name" 2>/dev/null) || continue
-  for l in "$c"/temp*_label; do
-    [ -r "$l" ] && echo "temp $n|$(cat "$l")|$(cat "${l%_label}_input" 2>/dev/null)"
-  done
-done
-"""
 
 # hwmon chip name -> the label of its package/die sensor. First match wins.
 CPU_SENSORS = (("k10temp", "Tctl"), ("zenpower", "Tdie"), ("coretemp", "Package id 0"))
@@ -70,12 +52,11 @@ class HostMetrics:
 
 
 def read(root: str = "/") -> HostMetrics:
-    container = os.environ.get(METRICS_CONTAINER_ENV, "").strip()
-    if container:
-        remote = read_remote(container, os.environ.get(METRICS_IMAGE_ENV, "").strip())
+    if os.environ.get(METRICS_FROM_DOCKER_ENV, "").strip() in {"1", "true", "yes"}:
+        remote = read_docker_info()
         if remote is not None:
             return remote
-        log.warning("Host metrics from the runner host unreadable or invalid; no spare cores")
+        log.warning("Docker /info of the runner host unreadable; reporting no spare cores")
         return SAFE_METRICS
     base = Path(root)
     return HostMetrics(
@@ -139,78 +120,33 @@ def _text(path: Path) -> str:
         return ""
 
 
-# Used whenever the runner host's metrics are unreadable or implausible: no spare cores, so
-# bad or spoofed data can never enlarge this host's share. Not "hot": the host keeps
-# running what federation still assigns it, so a broken reader does not stop CI.
+# Used when the runner host's /info cannot be read: no spare cores, never "hot".
 SAFE_METRICS = HostMetrics(
     cores=1, cpu_count=1, load1=1.0, mem_total_mb=0, mem_available_mb=0, temp_c=None
 )
 
 
-def read_remote(container: str, image: str = "", timeout: float = 10) -> HostMetrics | None:
-    """Metrics of the Docker host that runs `container`; None if unreadable or invalid."""
-    if not _CONTAINER_ID_RE.fullmatch(container) or (image and not _IMAGE_ID_RE.fullmatch(image)):
-        log.error(
-            "%s must be a full container ID and %s an image ID",
-            METRICS_CONTAINER_ENV,
-            METRICS_IMAGE_ENV,
+def read_docker_info(timeout: float = 10) -> HostMetrics | None:
+    """Cores and memory of the Docker host DOCKER_HOST points at; no load or temperature."""
+    try:
+        done = subprocess.run(
+            ["docker", "info", "--format", "{{json .}}"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
         )
+        info = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if image:
-        found = _run(["docker", "inspect", "--format", "{{.Image}}", container], timeout)
-        if found is None or found.strip() != image:
-            return None
-    out = _run(["docker", "exec", container, "sh", "-c", _REMOTE_SCRIPT], timeout)
-    return None if out is None else parse_remote(out)
+    return parse_docker_info(info)
 
 
-def _run(args: list[str], timeout: float) -> str | None:
-    try:
-        done = subprocess.run(args, capture_output=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError):
+def parse_docker_info(info: object) -> HostMetrics | None:
+    if not isinstance(info, dict):
         return None
-    if done.returncode != 0 or len(done.stdout) > MAX_REMOTE_BYTES:
+    cores, memory = info.get("NCPU"), info.get("MemTotal")
+    if type(cores) is not int or type(memory) is not int:
         return None
-    return done.stdout.decode("utf-8", "replace")
-
-
-def parse_remote(text: str) -> HostMetrics | None:
-    """Range-checked metrics from the reader script's output; None on anything odd."""
-    if len(text) > MAX_REMOTE_BYTES:
+    if not 1 <= cores <= MAX_CORES or not 0 <= memory <= 1 << 50:
         return None
-    values: dict[str, str] = {}
-    temps: dict[tuple[str, str], str] = {}
-    for line in text.splitlines():
-        kind, _, rest = line.partition(" ")
-        if kind == "mem":
-            name, _, amount = rest.partition(":")
-            values[name] = amount.split()[0] if amount.split() else ""
-        elif kind == "temp":
-            chip, label, value = [*rest.split("|"), "", ""][:3]
-            temps.setdefault((chip, label), value.strip())
-        elif kind in {"cores", "cpus", "load"}:
-            values[kind] = rest.strip()
-    try:
-        cores = int(values["cores"])
-        cpus = int(values.get("cpus") or cores)
-        load1 = float(values["load"])
-        mem_total = int(values.get("MemTotal") or 0) // 1024
-        mem_available = int(values.get("MemAvailable") or 0) // 1024
-    except (KeyError, ValueError):
-        return None
-    if not (
-        1 <= cores <= cpus <= MAX_CORES
-        and math.isfinite(load1)
-        and 0 <= load1 <= 100_000
-        and 0 <= mem_available <= mem_total <= 1 << 30
-    ):
-        return None
-    temp_c = None
-    for chip, label in CPU_SENSORS:
-        value = temps.get((chip, label), "")
-        if value.lstrip("-").isdigit():
-            temp_c = int(value) / 1000
-            break
-    if temp_c is not None and not -50 <= temp_c <= 150:
-        return None
-    return HostMetrics(cores, cpus, load1, mem_total, mem_available, temp_c)
+    return HostMetrics(cores, cores, 0.0, memory // 1024**2, 0, None)
