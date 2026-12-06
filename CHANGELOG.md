@@ -1,3 +1,9 @@
+## [1.8.1](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.0...v1.8.1) (2026-12-06)
+
+### Bug Fixes
+
+* **runner:** protect revisioned Node toolcache refresh (CF-284) ([#64](https://github.com/mechemsi/selfhosted-runner-swarm/issues/64)) ([e44ae64](https://github.com/mechemsi/selfhosted-runner-swarm/commit/e44ae64a53d6139a5ffe4702dfca3798c83124d9))
+
 ## [1.8.0](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.7.0...v1.8.0) (2026-12-04)
 
 ### Features
