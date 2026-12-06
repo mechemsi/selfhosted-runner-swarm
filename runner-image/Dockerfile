@@ -11,9 +11,7 @@ LABEL rorch.keep=true
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Toolchain versions to pre-stage for actions/setup-* (avoids download on every run)
-# Node 22.23+ bundles npm 10.9.9, whose tar 7.5.22 clears the CRITICAL/HIGH tar
-# advisories that npm 10.9.4 and older (tar 6.x) carry.
-ARG NODE_VERSION=22.23.3
+ARG NODE_VERSION=22.23.5
 ARG PYTHON_VERSION=3.11.12
 
 # Install dependencies for both runner modes.
@@ -62,10 +60,41 @@ ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
 # ── Pre-stage Node for actions/setup-node ────────────────────────────────────
 # Stored in /opt/toolcache-staging; entrypoint copies to /opt/hostedtoolcache
 # (which is a bind-mount from the host) on first boot.
-RUN mkdir -p "/opt/toolcache-staging/node/${NODE_VERSION}/x64" \
-    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
-       | tar -xJ --strip-components=1 -C "/opt/toolcache-staging/node/${NODE_VERSION}/x64" \
-    && touch "/opt/toolcache-staging/node/${NODE_VERSION}/x64.complete"
+RUN <<'EOF'
+set -eu
+node_dir="/opt/toolcache-staging/node/${NODE_VERSION}/x64"
+tmp_dir="$(mktemp -d)"
+export PATH="$node_dir/bin:$PATH"
+export npm_config_cache="$tmp_dir/cache"
+
+mkdir -p "$node_dir"
+curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o "$tmp_dir/node.tar.xz"
+tar -xJf "$tmp_dir/node.tar.xz" --strip-components=1 -C "$node_dir"
+
+# Node 22 and npm 10 still ship cross-spawn 7.0.6 (CVE-2026-137199).
+# Replace affected bundled dependencies within npm's supported major ranges.
+npm install --global --prefix="$node_dir" --ignore-scripts --no-audit --no-fund npm@10.9.11
+npm_modules="$node_dir/lib/node_modules/npm/node_modules"
+set -- cross-spawn@7.1.2 brace-expansion@2.1.8 ip-address@10.7.7 picomatch@4.0.7 tar@7.5.24
+for spec in "$@"; do
+    name="${spec%@*}"
+    version="${spec##*@}"
+    npm pack --ignore-scripts --pack-destination "$tmp_dir" --silent "$spec"
+    # Keep nested dependencies such as cross-spawn's version of which.
+    find "$npm_modules/$name" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +
+    tar -xzf "$tmp_dir/$name-$version.tgz" --strip-components=1 -C "$npm_modules/$name"
+    test "$(node -p 'require(process.argv[1]).version' "$npm_modules/$name/package.json")" = "$version"
+done
+
+cross_spawn_version="$(node -p 'require(process.argv[1]).version' "$npm_modules/cross-spawn/package.json")"
+printf '7.1.0\n%s\n' "$cross_spawn_version" | sort -V -C
+test "$(node --version)" = "v${NODE_VERSION}"
+test "$(npm --version)" = 10.9.11
+test "$(npx --version)" = 10.9.11
+printf '%s\n' "npm@$(npm --version)" "$@" > "$node_dir/.rorch-revision"
+touch "${node_dir}.complete"
+rm -rf "${tmp_dir:?}"
+EOF
 
 # Make pre-staged Node.js the default system node
 RUN ln -sf "/opt/toolcache-staging/node/${NODE_VERSION}/x64/bin/node" /usr/local/bin/node \

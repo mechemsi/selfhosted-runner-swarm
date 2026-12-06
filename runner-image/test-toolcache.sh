@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 Mechemsi. All rights reserved.
+# Licensed under the MIT License. See LICENSE file in the project root.
+
+set -euo pipefail
+
+docker run --rm -i --tmpfs /opt/hostedtoolcache --entrypoint bash "${1:?Runner image is required}" -se <<'EOF'
+set -euo pipefail
+
+version="$(node -p 'process.versions.node')"
+staged="/opt/toolcache-staging/node/${version}/x64"
+legacy="/opt/hostedtoolcache/node/${version}/x64"
+package=lib/node_modules/npm/node_modules/cross-spawn/package.json
+cross_spawn() {
+    node -p 'require(process.argv[1]).version' "${1}/${package}"
+}
+
+# setup-node marks a stock installation complete after extracting it.
+mkdir -p "${legacy}"
+curl -fsSL "https://nodejs.org/dist/v${version}/node-v${version}-linux-x64.tar.xz" \
+    | tar -xJ --strip-components=1 -C "${legacy}"
+touch "${legacy}.complete" "${legacy}/stock-only"
+stock="$(cross_spawn "${legacy}")"
+echo "Stock cache cross-spawn: ${stock}"
+
+# Run the entrypoint through startup with a stand-in for GitHub registration.
+cd "$(mktemp -d)"
+chown runner:runner .
+cat > run.sh <<'RUNNER'
+#!/bin/sh
+set -eu
+test "${RUNNER_TOOL_CACHE}" = "${AGENT_TOOLSDIRECTORY}"
+test -w "${RUNNER_TOOL_CACHE}/node"
+printf '%s\n' "${RUNNER_TOOL_CACHE}" > toolcache-root
+RUNNER
+chmod 0755 run.sh
+export RORCH_JIT_CONFIG=test RORCH_NO_DOCKER=1 RUNNER_NAME=toolcache-test
+/entrypoint.sh
+cache_root="$(cat toolcache-root)"
+cached="${cache_root}/node/${version}/x64"
+test -f "${legacy}/stock-only"
+test "$(cross_spawn "${legacy}")" = "${stock}"
+
+# A completed stock entry inside this revision's cache still needs repair.
+rm -rf "${cached:?}"
+cp -a "${legacy}" "${cached}"
+test -f "${cached}.complete"
+/entrypoint.sh
+
+actual="$(cross_spawn "${cached}")"
+expected="$(cross_spawn "${staged}")"
+echo "Warmed cache cross-spawn: ${actual} (expected ${expected})"
+test "${actual}" = "${expected}"
+printf '7.1.0\n%s\n' "${actual}" | sort -V -C
+test ! -e "${cached}/stock-only"
+test -f "${cached}.complete"
+test "$(PATH="${cached}/bin:${PATH}" npm --version)" = "$(npm --version)"
+
+touch "${cached}/current-only"
+/entrypoint.sh
+test -f "${cached}/current-only"
+
+# A second image stages the same Node version with a different npm revision.
+mv "${staged}" "${staged}.original"
+cp -a "${legacy}" "${staged}"
+printf '%s\n' stock-revision > "${staged}/.rorch-revision"
+/entrypoint.sh
+test -f "${cached}/current-only" || {
+    echo "Starting another revision replaced the first runner's cached Node"
+    exit 1
+}
+test "$(cross_spawn "${cached}")" = "${expected}"
+other_root="$(cat toolcache-root)"
+test "${other_root}" != "${cache_root}"
+other_cached="${other_root}/node/${version}/x64"
+test -f "${other_cached}.complete"
+test "$(cross_spawn "${other_cached}")" = "${stock}"
+
+mv "${staged}" "${staged}.alternate"
+mv "${staged}.original" "${staged}"
+/entrypoint.sh
+test "$(cat toolcache-root)" = "${cache_root}"
+test -f "${cached}/current-only"
+test "$(cross_spawn "${other_cached}")" = "${stock}"
+
+# Reject linked cache parents before touching either revision.
+assert_link_rejected() {
+    local path="$1" target="$2" startup_log
+    mv "${path}" "${path}.original"
+    ln -s "${target}" "${path}"
+    if startup_log=$(/entrypoint.sh 2>&1); then
+        echo "Startup accepted a symlink at ${path}"
+        return 1
+    fi
+    printf '%s\n' "${startup_log}"
+    grep -Fxq "ERROR: Unsafe toolcache directory: ${path}" <<< "${startup_log}"
+    test -f "${other_cached}.complete"
+    test "$(cross_spawn "${other_cached}")" = "${stock}"
+    unlink "${path}"
+    mv "${path}.original" "${path}"
+}
+
+assert_link_rejected "${cache_root}" "${other_root}"
+assert_link_rejected "${cache_root}/node" "${other_root}/node"
+assert_link_rejected "${cached%/x64}" "${other_cached%/x64}"
+/entrypoint.sh
+test -f "${cached}/current-only"
+EOF

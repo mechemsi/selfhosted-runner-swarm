@@ -490,6 +490,14 @@ never built locally.
 > `'using: node24' is not supported`. CI asserts this on every image build, and a weekly
 > job opens an issue when upstream moves ahead of the pinned version.
 
+### Shared Node toolcache updates
+
+The runner warms a subdirectory of `/opt/hostedtoolcache` keyed by the staged
+Node version and bundled npm revision. Setup actions use that subdirectory, so
+pools pinned to different revisions can run at the same time. Older images can
+keep using the flat cache. Each new revision starts with a fresh cache, and its
+directory stays on disk for reuse or rollback.
+
 ### PHP in the runner image
 
 `shivammathur/setup-php` on a self-hosted runner installs PHP with apt from the ondrej/php
