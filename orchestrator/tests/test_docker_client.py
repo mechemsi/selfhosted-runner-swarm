@@ -14,6 +14,7 @@ from typing import ClassVar
 import pytest
 
 from rorch import docker_client
+from rorch.aged_runners import DrainingDockerClient
 from rorch.config import PoolConfig
 from rorch.docker_client import (
     JOB_STARTED_HOOK_PATH,
@@ -183,23 +184,30 @@ class TestEnsureImage:
 
 class TestCleanupAged:
     _PS_OUTPUT = (
-        "gh-runner-orchestrator\t3 hours\n"  # excluded → keep
-        "gh-runner-tt-aaaaaaaa\t2 hours\n"  # aged → kill
-        "gh-runner-tt-bbbbbbbb\t5 minutes\n"  # fresh → keep
-        "gh-runner-tt-cccccccc\tAbout an hour\n"  # unparseable → keep (safe)
+        "gh-runner-orchestrator\t3 hours\trunning\n"
+        "gh-runner-tt-aaaaaaaa\t2 hours\trunning\n"
+        "gh-runner-tt-bbbbbbbb\t5 minutes\trunning\n"
+        "gh-runner-tt-cccccccc\tAbout an hour\trunning\n"
     )
 
-    def _client(self, monkeypatch: pytest.MonkeyPatch, removed: list[str]) -> DockerClient:
+    def test_drains_only_aged_and_not_excluded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        drained: list[str] = []
+
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
                 return self._PS_OUTPUT, 0
-            if args[0] == "rm":
-                removed.append(args[-1])
+            if args[0] == "exec":
+                drained.append(args[-4])
+                return "github", 0
+            assert args[0] == "top"
             return "", 0
 
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
-        return client
+        client.cleanup_aged(
+            "gh-runner", 60, frozenset({"gh-runner-orchestrator"}), drain_github=lambda _: True
+        )
+        assert drained == ["gh-runner-tt-aaaaaaaa"]
 
     @staticmethod
     def _wait_for_events(client: DockerClient) -> None:
@@ -208,20 +216,119 @@ class TestCleanupAged:
             writer.join(timeout=2)
             assert not writer.is_alive()
 
-    def test_kills_only_aged_and_not_excluded(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        removed: list[str] = []
-        client = self._client(monkeypatch, removed)
-        client.cleanup_aged("gh-runner", 60, exclude=frozenset({"gh-runner-orchestrator"}))
-        assert removed == ["gh-runner-tt-aaaaaaaa"]
+    def test_drain_protects_runner_removed_from_online_inventory(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        commands: list[str] = []
+        client = DrainingDockerClient()
 
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            commands.append(args[0])
+            if args[0] == "ps":
+                state = "\trunning" if "{{.State}}" in args[-1] else ""
+                return f"{name}\t31 minutes{state}", 0
+            return ("github" if args[0] == "exec" else ""), 0
+
+        def drain_github(_name: str) -> bool:
+            client.cleanup_stuck("gh-runner-tt", set())
+            return True
+
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        client.cleanup_stuck("gh-runner-tt", set())
+
+        assert commands == ["ps", "top", "exec", "ps", "ps"]
+
+    @pytest.mark.regression
+    @pytest.mark.parametrize("updated_limit", [30, 60, 0])
+    def test_drain_waits_for_a_job_assigned_after_inspection(
+        self, monkeypatch: pytest.MonkeyPatch, updated_limit: int
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        state = "running"
+        process = "Runner.Listener"
+        commands: list[list[str]] = []
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            commands.append(args)
+            if args[0] == "ps":
+                suffix = f"\t{state}" if "{{.State}}" in args[-1] else ""
+                return f"{name}\t31 minutes{suffix}", 0
+            if args[0] == "top":
+                return f"UID PID CMD\n1000 2 /bin/{process}", 0
+            return ("github" if args[0] == "exec" else ""), 0
+
+        def drain_github(runner: str) -> bool:
+            nonlocal process
+            assert runner == name
+            process = "Runner.Worker"
+            return True
+
+        client = DrainingDockerClient()
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", updated_limit, drain_github=drain_github)
+        assert process == "Runner.Worker"
+        expected = ["ps", "top", "exec", "ps"]
+        if updated_limit == 30:
+            expected.append("top")
+        assert [args[0] for args in commands] == expected
+        process = "Runner.Listener"
+        client.cleanup_stuck("gh-runner-tt", set())
+        assert [args[0] for args in commands] == [*expected, "ps"]
+
+        state = "exited"
+        client.cleanup_aged("gh-runner", updated_limit, drain_github=drain_github)
+        assert [args for args in commands if args[0] == "rm"] == [["rm", "-v", name]]
+
+    @pytest.mark.regression
+    @pytest.mark.parametrize(
+        ("provider", "age", "idle_limit"),
+        [("github", "31 minutes", 30), ("gitea", "31 minutes", 30), ("github", "8 hours", 480)],
+    )
+    def test_failed_drain_retries_without_forcing_removal(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, age: str, idle_limit: int
+    ) -> None:
+        name = "gh-runner-tt-aaaaaaaa"
+        commands: list[str] = []
+        requests: list[str] = []
+
+        def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
+            commands.append(args[0])
+            if args[0] == "ps":
+                return f"{name}\t{age}\trunning", 0
+            if args[0] == "exec":
+                return provider, 0
+            return "", 0
+
+        def drain_github(runner: str) -> bool:
+            requests.append(runner)
+            return False
+
+        client = DrainingDockerClient()
+        monkeypatch.setattr(client, "_capture", fake_capture)
+        client.cleanup_aged("gh-runner", idle_limit, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", idle_limit, drain_github=drain_github)
+
+        assert commands == ["ps", "top", "exec"] * 2
+        assert requests == ([name, name] if provider == "github" else [])
+
+    @pytest.mark.regression
     @pytest.mark.parametrize(
         ("age", "process", "idle_limit", "event", "removed"),
         [
-            pytest.param("31 minutes", "Runner.Listener", 30, "aged_kill", True, id="idle"),
+            pytest.param("31 minutes", "Runner.Listener", 30, "aged_drain", False, id="idle"),
+            pytest.param(
+                "6 hours", "Runner.Listener", 30, "aged_kill", True, id="idle-at-hard-ceiling"
+            ),
             pytest.param("31 minutes", "Runner.Worker", 30, "aged_busy_spared", False, id="busy"),
             pytest.param("6 hours", "Runner.Worker", 30, "aged_busy_kill", True, id="busy-ceiling"),
             pytest.param("7 hours", "Runner.Worker", 480, "aged_busy_kill", True, id="own-limit"),
             pytest.param("7 hours", "Runner.Listener", 480, None, False, id="long-idle-limit"),
+            pytest.param(
+                "8 hours", "Runner.Listener", 480, "aged_drain", False, id="at-long-idle-limit"
+            ),
         ],
     )
     def test_age_policy_checks_for_a_job(
@@ -240,16 +347,24 @@ class TestCleanupAged:
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             commands.append(args)
             if args[0] == "ps":
-                return ("" if remove_command in commands else f"{name}\t{age}"), 0
+                return ("" if remove_command in commands else f"{name}\t{age}\trunning"), 0
             if args[0] == "top":
                 return f"UID PID CMD\n1000 2 /bin/{process}", 0
+            if args[0] == "exec":
+                return "github", 0
             return "", 0
 
+        drain_requests: list[str] = []
+
+        def drain_github(runner: str) -> bool:
+            drain_requests.append(runner)
+            return True
+
         store = Store(":memory:")
-        client = DockerClient(store=store)
+        client = DrainingDockerClient(store=store)
         monkeypatch.setattr(client, "_capture", fake_capture)
-        client.cleanup_aged("gh-runner", idle_limit)
-        client.cleanup_aged("gh-runner", idle_limit)
+        client.cleanup_aged("gh-runner", idle_limit, drain_github=drain_github)
+        client.cleanup_aged("gh-runner", idle_limit, drain_github=drain_github)
         self._wait_for_events(client)
 
         assert [args for args in commands if args[0] == "rm"] == (
@@ -258,84 +373,88 @@ class TestCleanupAged:
         assert [(row["event"], row["container"]) for row in store.recent_events()] == (
             [(event, name)] if event else []
         )
+        assert drain_requests == ([name] if event == "aged_drain" else [])
         assert [args for args in commands if args[0] == "top"] == [["top", name]] * (
             1 if removed else 2
         )
         store.close()
 
     @pytest.mark.parametrize(
-        ("next_top", "removed"),
+        ("next_top", "drained"),
         [
-            pytest.param(("", 1), True, id="inspection-still-fails"),
+            pytest.param(("", 1), False, id="inspection-still-fails"),
             pytest.param(("UID PID CMD\n1000 2 /bin/Runner.Listener", 0), True, id="idle"),
             pytest.param(("UID PID CMD\n1000 2 /bin/Runner.Worker", 0), False, id="busy"),
         ],
     )
     def test_rechecks_runner_after_process_inspection_fails(
-        self, monkeypatch: pytest.MonkeyPatch, next_top: tuple[str, int], removed: bool
+        self, monkeypatch: pytest.MonkeyPatch, next_top: tuple[str, int], drained: bool
     ) -> None:
         name = "gh-runner-tt-aaaaaaaa"
-        removals: list[str] = []
+        drains: list[str] = []
         top_results = iter([("", 1), next_top])
 
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
-                return f"{name}\t31 minutes", 0
+                return f"{name}\t31 minutes\trunning", 0
             if args[0] == "top":
                 return next(top_results)
-            if args[0] == "rm":
-                removals.append(args[-1])
-            return "", 0
+            assert args[0] == "exec"
+            drains.append(args[-4])
+            return "github", 0
 
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
-        client.cleanup_aged("gh-runner", 30)
-        assert removals == []
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
+        assert drains == []
 
-        client.cleanup_aged("gh-runner", 30)
-        assert removals == ([name] if removed else [])
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
+        assert drains == ([name] if drained else [])
         assert next(top_results, None) is None
 
     def test_disabled_when_zero(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        removed: list[str] = []
         captured: list[str] = []
 
         def fake_capture(args: list[str]) -> tuple[str, int]:
             captured.append(args[0])
             return "", 0
 
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
         client.cleanup_aged("gh-runner", 0)
         assert captured == []  # no docker call at all when disabled
-        assert removed == []
 
     def test_checks_job_after_waiting_for_a_removal_worker(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         idle = "gh-runner-tt-aaaaaaaa"
         assigned = "gh-runner-tt-bbbbbbbb"
-        removed: list[str] = []
+        drained: list[str] = []
 
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
-                return f"{idle}\t31 minutes\n{assigned}\t31 minutes", 0
+                return f"{idle}\t31 minutes\trunning\n{assigned}\t31 minutes\trunning", 0
             if args[0] == "top":
-                process = "Runner.Worker" if args[1] == assigned and idle in removed else "idle"
+                process = "Runner.Worker" if args[1] == assigned and idle in drained else "idle"
                 return f"UID PID CMD\n1000 2 {process}", 0
-            assert args[0] == "rm"
-            removed.append(args[-1])
-            return "", 0
+            assert args[0] == "exec"
+            drained.append(args[-4])
+            return "github", 0
 
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(docker_client, "MAX_DOCKER_CLEANUP_WORKERS", 1)
         monkeypatch.setattr(client, "_capture", fake_capture)
-        client.cleanup_aged("gh-runner", 30)
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
 
-        assert removed == [idle]
+        assert drained == [idle]
 
+    @pytest.mark.regression
+    @pytest.mark.parametrize(
+        ("age", "force"),
+        [("31 minutes", False), ("6 hours", True)],
+    )
     def test_inspection_timeout_enters_aged_retry_policy(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, age: str, force: bool
     ) -> None:
         name = "gh-runner-tt-aaaaaaaa"
         timeouts: list[float | None] = []
@@ -345,27 +464,28 @@ class TestCleanupAged:
             cmd: list[str], *, capture_output: bool, text: bool, timeout: float | None = None
         ) -> subprocess.CompletedProcess[str]:
             if cmd[1] == "ps":
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}\t31 minutes")
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}\t{age}\trunning")
             if cmd[1] == "top":
                 timeouts.append(timeout)
                 raise subprocess.TimeoutExpired(cmd, timeout or 0)
-            assert cmd[1] == "rm"
-            removed.append(cmd[-1])
+            assert cmd[1:] == ["rm", "-f", "-v", name]
+            removed.append(name)
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
         monkeypatch.setattr(subprocess, "run", fake_run)
-        client = DockerClient()
+        client = DrainingDockerClient()
         client.cleanup_aged("gh-runner", 30)
         assert removed == []
         client.cleanup_aged("gh-runner", 30)
 
-        assert removed == [name]
+        assert removed == ([name] if force else [])
         assert timeouts == [5, 5]
 
+    @pytest.mark.regression
     @pytest.mark.parametrize(
         ("final_age", "final_process", "event"),
         [
-            pytest.param("31 minutes", "Runner.Listener", "aged_kill", id="idle-recovery"),
+            pytest.param("31 minutes", "Runner.Listener", "aged_drain", id="idle-recovery"),
             pytest.param("6 hours", None, "aged_busy_kill", id="busy-ceiling"),
         ],
     )
@@ -377,7 +497,7 @@ class TestCleanupAged:
         event: str,
     ) -> None:
         name = "gh-runner-tt-aaaaaaaa"
-        removed: list[str] = []
+        actions: list[str] = []
         timeouts: list[float | None] = []
         age = "31 minutes"
         processes = iter(("Runner.Worker", None, None, final_process, final_process))
@@ -386,33 +506,35 @@ class TestCleanupAged:
             cmd: list[str], *, capture_output: bool, text: bool, timeout: float | None = None
         ) -> subprocess.CompletedProcess[str]:
             if cmd[1] == "ps":
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}\t{age}")
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}\t{age}\trunning")
             if cmd[1] == "top":
                 process = next(processes)
                 if process is None:
                     timeouts.append(timeout)
                     raise subprocess.TimeoutExpired(cmd, timeout or 0)
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"UID PID CMD\n1000 2 {process}")
+            actions.append(cmd[1])
+            if cmd[1] == "exec":
+                return subprocess.CompletedProcess(cmd, 0, stdout="github")
             assert cmd[1:] == ["rm", "-f", "-v", name]
-            removed.append(cmd[-1])
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
         store = Store(":memory:")
         monkeypatch.setattr(subprocess, "run", fake_run)
-        client = DockerClient(store=store)
-        client.cleanup_aged("gh-runner", 30)
-        client.cleanup_aged("gh-runner", 30)
-        client.cleanup_aged("gh-runner", 30)
+        client = DrainingDockerClient(store=store)
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
         assert timeouts == [5, 5]
-        assert removed == []
+        assert actions == []
 
         age = final_age
-        client.cleanup_aged("gh-runner", 30)
+        client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
         if final_process is None:
-            assert removed == []
-            client.cleanup_aged("gh-runner", 30)
+            assert actions == []
+            client.cleanup_aged("gh-runner", 30, drain_github=lambda _: True)
         self._wait_for_events(client)
-        assert removed == [name]
+        assert actions == (["rm"] if final_process is None else ["exec"])
         assert [row["event"] for row in reversed(store.recent_events())] == [
             "aged_busy_spared",
             event,
@@ -425,11 +547,11 @@ class TestCleanupAged:
 
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
-                return "\n".join(f"{name}\t31 minutes" for name in names), 0
+                return "\n".join(f"{name}\t31 minutes\trunning" for name in names), 0
             worker_commands.append(args)
             return "UID PID CMD\n1000 2 /bin/Runner.Worker", 0
 
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
         client.cleanup_aged("gh-runner", 30)
         assert sorted(worker_commands) == [["top", name] for name in names[:4]]
@@ -448,14 +570,14 @@ class TestCleanupAged:
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             commands.append(args[0])
             if args[0] == "ps":
-                return f"{name}\t31 minutes", 0
+                return f"{name}\t6 hours\trunning", 0
             if args[0] == "top":
                 started.set()
                 assert release.wait(timeout=5)
                 return "", 1
             return "", 0
 
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", fake_capture)
         monkeypatch.setattr(docker_client, "AGED_CLEANUP_TIMEOUT", 0.25, raising=False)
         with ThreadPoolExecutor(max_workers=1) as lane:
@@ -490,12 +612,13 @@ class TestCleanupAged:
 
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
-                return "\n".join(f"{name}\t31 minutes" for name in names), 0
+                return "\n".join(f"{name}\t6 hours\trunning" for name in names), 0
             if args[0] == "rm":
+                assert args[1:3] == ["-f", "-v"]
                 removed.append(args[-1])
             return "", 0
 
-        client = DockerClient(store=store)
+        client = DrainingDockerClient(store=store)
         monkeypatch.setattr(client, "_capture", fake_capture)
         monkeypatch.setattr(store, "record_event", stalled_record)
         monkeypatch.setattr(docker_client, "MAX_DOCKER_CLEANUP_WORKERS", 1)

@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rorch.aged_runners import DrainingDockerClient
 from rorch.config import PoolConfig, _load_from_yaml, validation_errors
 from rorch.docker_client import DockerClient
 from rorch.gitea_client import ForgeClients, GiteaClient
@@ -166,11 +167,12 @@ class TestJobDetection:
         monkeypatch.setattr(client, "_capture", capture)
         assert client.has_running_job("c") is expected
 
+    @pytest.mark.regression
     @pytest.mark.parametrize(
         ("age", "has_registration", "removed"),
         [
             pytest.param("31 minutes", False, False, id="between-steps"),
-            pytest.param("31 minutes", True, True, id="idle"),
+            pytest.param("31 minutes", True, False, id="idle"),
             pytest.param("6 hours", False, True, id="busy-ceiling"),
         ],
     )
@@ -188,9 +190,11 @@ class TestJobDetection:
 
         def fake_capture(args: list[str], *, timeout: float | None = None) -> tuple[str, int]:
             if args[0] == "ps":
-                return f"{name}\t{age}", 0
+                return f"{name}\t{age}\trunning", 0
             if args == ["top", name]:
                 return IDLE, 0
+            if args[:2] == ["exec", "--user"]:
+                return "gitea", 0
             if args[0] == "exec":
                 result = subprocess.run(
                     args[4:], cwd=tmp_path, capture_output=True, text=True, timeout=timeout
@@ -199,10 +203,12 @@ class TestJobDetection:
             return "", 0
 
         capture = MagicMock(side_effect=fake_capture)
-        client = DockerClient()
+        client = DrainingDockerClient()
         monkeypatch.setattr(client, "_capture", capture)
 
-        client.cleanup_aged("gh-runner", 30)
+        drain_github = MagicMock(return_value=True)
+        client.cleanup_aged("gh-runner", 30, drain_github=drain_github)
+        drain_github.assert_not_called()
 
         commands = [call.args[0] for call in capture.call_args_list]
         probe = ["exec", "--workdir", "/home/runner/actions-runner", name, "sh", "-c"]
