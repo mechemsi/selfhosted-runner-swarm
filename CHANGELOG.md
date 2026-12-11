@@ -1,3 +1,9 @@
+## [1.8.2](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.1...v1.8.2) (2026-12-11)
+
+### Bug Fixes
+
+* **scan:** also scan the newest runs GitHub's status listings leave out ([#71](https://github.com/mechemsi/selfhosted-runner-swarm/issues/71)) ([da42e64](https://github.com/mechemsi/selfhosted-runner-swarm/commit/da42e645a5b9d22b2a82ac938cc09fb7a38afe2e))
+
 ## [1.8.1](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.0...v1.8.1) (2026-12-06)
 
 ### Bug Fixes
