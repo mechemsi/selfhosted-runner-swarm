@@ -39,6 +39,9 @@ _QUEUE_PAGE_SIZE = 50
 # until a newer run's runners happened to take them). The newest runs, listed without a
 # status filter, are checked as well; a run that is not completed there gets its jobs read.
 _RECENT_RUNS_PATH = "runs?per_page=" + str(_QUEUE_PAGE_SIZE)
+# Runs found that way are followed by id until they complete, even once newer runs push them
+# off that page. Bounded per repo; the oldest ids go first.
+MAX_MISSED_RUNS_PER_REPO = 100
 _RETRYABLE_READ_STATUS = {408, 500, 502, 503, 504}
 # Pools on one repository (CI, heavy, deploy, main lanes) tick together and used to scan it
 # once each. A scan response younger than this is reused, so the repo costs one scan per tick
@@ -127,6 +130,7 @@ class GitHubClient:
         self._conditional_cache: OrderedDict[tuple[bytes, str], ConditionalResponse] = OrderedDict()
         self._shared_scans: dict[tuple[bytes, str], tuple[float, Any]] = {}
         self._shared_scan_locks: dict[tuple[bytes, str], threading.Lock] = {}
+        self._missed_runs: dict[tuple[bytes, str], set[int]] = {}
         self._last_mutation_at = 0.0
         self._last_remaining: int | None = None
         self._last_reset_at: float | None = None
@@ -536,29 +540,57 @@ class GitHubClient:
         seen: set[int],
         jobs: list[JobInfo] | None,
     ) -> QueueScan:
-        """Scan the newest runs the status-filtered listings missed (one page, no filter)."""
+        """Scan unfinished runs the status-filtered listings missed.
+
+        The newest runs come from one unfiltered page; a run found that way is remembered and
+        read by id on later ticks until it completes, so newer runs cannot push it out of sight.
+        """
         data = self._get_shared(pool.pat, path)
         runs = data.get("workflow_runs") if isinstance(data, dict) else None
-        if not isinstance(runs, list):
-            return QueueScan(failed=1)
-        scan = QueueScan()
-        for run in runs:
-            if run.get("status") == "completed" or run["id"] in seen:
+        scan = QueueScan() if isinstance(runs, list) else QueueScan(failed=1)
+        key = (hashlib.sha256(pool.pat.encode()).digest(), path)
+        with self._state_lock:
+            missed = set(self._missed_runs.get(key, ()))
+        on_page: set[int] = set()
+        for run in runs if isinstance(runs, list) else []:
+            on_page.add(run["id"])
+            if run.get("status") == "completed":
+                missed.discard(run["id"])
+            elif run["id"] not in seen:
+                seen.add(run["id"])
+                missed.add(run["id"])
+                scan += self._scan_missed_run(pool, repo, run, jobs)
+        for run_id in sorted(missed - on_page - seen):
+            run = self._get_shared(pool.pat, f"/repos/{pool.owner}/{repo}/actions/runs/{run_id}")
+            if not isinstance(run, dict) or run.get("status") == "completed":
+                # Gone (deleted) or finished; a failed read is counted and the id dropped.
+                scan += QueueScan(failed=0 if isinstance(run, dict) else 1)
+                missed.discard(run_id)
                 continue
-            seen.add(run["id"])
-            found = self._scan_run(pool, repo, run, jobs)
-            if found.ages:
-                log.info(
-                    "[%s] %s run %s (%s) has %d queued job(s) but is missing from GitHub's "
-                    "status listings",
-                    pool.name,
-                    repo,
-                    run["id"],
-                    run.get("status"),
-                    len(found.ages),
-                )
-            scan += found
+            seen.add(run_id)
+            scan += self._scan_missed_run(pool, repo, run, jobs)
+        with self._state_lock:
+            if missed:
+                self._missed_runs[key] = set(sorted(missed)[-MAX_MISSED_RUNS_PER_REPO:])
+            else:
+                self._missed_runs.pop(key, None)
         return scan
+
+    def _scan_missed_run(
+        self, pool: PoolConfig, repo: str, run: dict[str, Any], jobs: list[JobInfo] | None
+    ) -> QueueScan:
+        found = self._scan_run(pool, repo, run, jobs)
+        if found.ages:
+            log.info(
+                "[%s] %s run %s (%s) has %d queued job(s) but is missing from GitHub's "
+                "status listings",
+                pool.name,
+                repo,
+                run["id"],
+                run.get("status"),
+                len(found.ages),
+            )
+        return found
 
     def _scan_run(
         self, pool: PoolConfig, repo: str, run: dict[str, Any], jobs: list[JobInfo] | None
