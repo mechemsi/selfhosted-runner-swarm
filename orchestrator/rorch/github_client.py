@@ -34,6 +34,11 @@ DEFAULT_MAX_CONCURRENT_REQUESTS = 8
 # already "queued" for a self-hosted label; leaving it out stranded those jobs forever.
 _ACTIVE_RUN_STATUSES = ("queued", "pending", "in_progress")
 _QUEUE_PAGE_SIZE = 50
+# GitHub's status-filtered run listings can leave a live run out for hours (cfieds,
+# 2026-12-06 and 2026-12-10: 14 jobs queued ~7 h while every listing above came back empty,
+# until a newer run's runners happened to take them). The newest runs, listed without a
+# status filter, are checked as well; a run that is not completed there gets its jobs read.
+_RECENT_RUNS_PATH = "runs?per_page=" + str(_QUEUE_PAGE_SIZE)
 _RETRYABLE_READ_STATUS = {408, 500, 502, 503, 504}
 # Pools on one repository (CI, heavy, deploy, main lanes) tick together and used to scan it
 # once each. A scan response younger than this is reused, so the repo costs one scan per tick
@@ -519,6 +524,36 @@ class GitHubClient:
                     continue
                 seen.add(run["id"])
                 scan += self._scan_run(pool, repo, run, jobs)
+        return scan + self._scan_recent_runs(
+            pool, repo, f"{runs_path}/{_RECENT_RUNS_PATH}{filters}", seen, jobs
+        )
+
+    def _scan_recent_runs(
+        self,
+        pool: PoolConfig,
+        repo: str,
+        path: str,
+        seen: set[int],
+        jobs: list[JobInfo] | None,
+    ) -> QueueScan:
+        """Scan the newest runs the status-filtered listings missed (one page, no filter)."""
+        data = self._get_shared(pool.pat, path)
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            return QueueScan(failed=1)
+        scan = QueueScan()
+        for run in runs:
+            if run.get("status") == "completed" or run["id"] in seen:
+                continue
+            seen.add(run["id"])
+            log.info(
+                "[%s] run %s (%s) is %s but missing from GitHub's status listings; scanning it",
+                pool.name,
+                run["id"],
+                repo,
+                run.get("status"),
+            )
+            scan += self._scan_run(pool, repo, run, jobs)
         return scan
 
     def _scan_run(

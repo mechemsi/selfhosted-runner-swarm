@@ -331,6 +331,8 @@ def _scan_client(responses: dict[str, object]) -> GitHubClient:
         for fragment, data in responses.items():
             if fragment in path:
                 return data
+        if "/runs?per_page=" in path:  # the unfiltered newest-runs listing, unless a test sets it
+            return {"workflow_runs": []}
         raise AssertionError(f"unexpected request {path}")
 
     client._get = fake_get  # type: ignore[method-assign]
@@ -428,6 +430,57 @@ class TestQueuedCount:
 
         assert client.get_queued_count(deploy_pool) == 1
         assert client.get_queued_count(pool) == 0
+
+    def test_run_missing_from_status_listings_is_found_among_recent_runs(
+        self, pool: PoolConfig
+    ) -> None:
+        """cfieds 2026-12-10: every status listing came back empty for ~7 h while 14 jobs waited."""
+        empty = {"workflow_runs": []}
+        client = _scan_client(
+            {
+                "status=": empty,
+                "runs?per_page=50": {
+                    "workflow_runs": [
+                        {"id": 1, "status": "queued"},
+                        {"id": 2, "status": "completed"},
+                        {"id": 3, "status": "in_progress"},
+                    ]
+                },
+                "runs/1/jobs": _JOBS,
+                "runs/3/jobs": {"jobs": [{"id": 30, "status": "queued", "labels": ["docker"]}]},
+            }
+        )
+        jobs: list[JobInfo] = []
+
+        assert client.get_queued_count(pool, jobs) == 2
+        assert [job.job_id for job in jobs] == [11]
+
+    def test_recent_run_already_listed_by_status_is_counted_once(self, pool: PoolConfig) -> None:
+        client = _scan_client(
+            {
+                "status=queued": _RUNS,
+                "status=": {"workflow_runs": []},
+                "runs?per_page=50": {"workflow_runs": [{"id": 1, "status": "queued"}]},
+                "runs/1/jobs": _JOBS,
+            }
+        )
+
+        assert client.get_queued_count(pool) == 1
+
+    def test_failed_recent_runs_request_warns(
+        self, pool: PoolConfig, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _scan_client(
+            {"status=queued": _RUNS, "status=": {"workflow_runs": []}, "runs/1/jobs": _JOBS}
+        )
+        client._get = (  # type: ignore[method-assign]
+            lambda pat, path, _get=client._get: (
+                None if path.endswith("runs?per_page=50") else _get(pat, path)
+            )
+        )
+
+        assert client.get_queued_count(pool) == 1
+        assert "Queue scan incomplete" in caplog.text
 
     def test_run_listed_under_two_statuses_is_counted_once(self, pool: PoolConfig) -> None:
         client = _scan_client(
@@ -620,7 +673,7 @@ class TestSharedScan:
         for thread in threads:
             thread.join(5)
 
-        assert len(calls) == len(set(calls)) == 3  # one per run status, not per pool
+        assert len(calls) == len(set(calls)) == 4  # one per run status + recent runs, not per pool
 
 
 class TestRequestConcurrency:

@@ -386,8 +386,11 @@ their `ETag`; unchanged `304 Not Modified` responses do not consume GitHub's pri
 At most `GITHUB_MAX_CONCURRENT_REQUESTS` GitHub requests are in flight at once (well under
 GitHub's documented limit of 100 concurrent requests), and mutating requests (runner
 deregistration) stay strictly serial, at least one second apart, as GitHub recommends. A repo
-check costs three requests when nothing is running (runners, queued runs, in-progress runs) plus
-one jobs request per active run.
+check costs five requests when nothing is running (runners, queued, pending and in-progress runs,
+and the newest 50 runs without a status filter) plus one jobs request per active run. The
+unfiltered listing is there because GitHub's status-filtered listings can leave a live run out for
+hours; a run that is not completed there but missing from them is scanned too, with an INFO line
+naming it. Unchanged listings come back as 304, which costs no rate limit.
 
 Pools that serve the same repository (a CI pool, a heavy lane, a deploy lane) share its scan:
 a run or jobs response fetched less than 10 seconds ago is reused and concurrent requests for
