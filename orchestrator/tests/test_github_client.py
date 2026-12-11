@@ -493,6 +493,51 @@ class TestQueuedCount:
         assert tick() == 0
         assert not any("/runs/3" in path for path in requests)  # forgotten once completed
 
+    def test_followed_run_survives_a_failed_read(self, pool: PoolConfig) -> None:
+        now = [100.0]
+        page: dict[str, object] = {"workflow_runs": [{"id": 3, "status": "in_progress"}]}
+        run_3: object = {"id": 3, "status": "in_progress"}
+
+        def fake_get(pat: str, path: str) -> object:
+            if "status=" in path:
+                return {"workflow_runs": []}
+            if path.endswith("runs?per_page=50"):
+                return page
+            if path.endswith("/runs/3"):
+                return run_3
+            if "runs/3/jobs" in path:
+                return {"jobs": [{"id": 30, "status": "queued", "labels": ["docker"]}]}
+            raise AssertionError(f"unexpected request {path}")
+
+        client = GitHubClient(monotonic=lambda: now[0])
+        client._get = fake_get  # type: ignore[method-assign]
+
+        def tick() -> int:
+            now[0] += 11
+            return client.get_queued_count(pool)
+
+        assert tick() == 1
+        page = {"workflow_runs": []}
+        run_3 = None  # GitHub read failed after retries
+        assert tick() == 0
+        run_3 = {"id": 3, "status": "in_progress"}
+        assert tick() == 1  # still followed
+        run_3 = None
+        now[0] += 24 * 3600
+        tick()  # failing for a day: given up
+        run_3 = {"id": 3, "status": "in_progress"}
+        assert tick() == 0
+
+    def test_concurrent_scan_keeps_runs_another_scan_added(self, pool: PoolConfig) -> None:
+        client = GitHubClient()
+        token_key = (b"k", "/path")
+        client._update_missed_runs(token_key, {1}, set(), 1.0)
+        # A slower scan that started before run 1 was added finishes with its own result.
+        client._update_missed_runs(token_key, {2}, {9}, 2.0)
+        assert client._missed_runs[token_key] == {1: 1.0, 2: 2.0}
+        client._update_missed_runs(token_key, set(), {1, 2}, 3.0)
+        assert token_key not in client._missed_runs
+
     def test_recent_run_already_listed_by_status_is_counted_once(self, pool: PoolConfig) -> None:
         client = _scan_client(
             {
