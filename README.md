@@ -389,8 +389,8 @@ deregistration) stay strictly serial, at least one second apart, as GitHub recom
 check costs five requests when nothing is running (runners, queued, pending and in-progress runs,
 and the newest 50 runs without a status filter) plus one jobs request per active run. The
 unfiltered listing is there because GitHub's status-filtered listings can leave a live run out for
-hours; a run that is not completed there but missing from them is scanned too, with an INFO line
-naming it. Unchanged listings come back as 304, which costs no rate limit.
+hours; a run that is not completed there but missing from them is scanned too, and an INFO line names
+it when it has queued jobs. Unchanged listings come back as 304, which costs no rate limit.
 
 Pools that serve the same repository (a CI pool, a heavy lane, a deploy lane) share its scan:
 a run or jobs response fetched less than 10 seconds ago is reused and concurrent requests for

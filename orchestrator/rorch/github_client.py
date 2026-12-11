@@ -546,14 +546,18 @@ class GitHubClient:
             if run.get("status") == "completed" or run["id"] in seen:
                 continue
             seen.add(run["id"])
-            log.info(
-                "[%s] run %s (%s) is %s but missing from GitHub's status listings; scanning it",
-                pool.name,
-                run["id"],
-                repo,
-                run.get("status"),
-            )
-            scan += self._scan_run(pool, repo, run, jobs)
+            found = self._scan_run(pool, repo, run, jobs)
+            if found.ages:
+                log.info(
+                    "[%s] %s run %s (%s) has %d queued job(s) but is missing from GitHub's "
+                    "status listings",
+                    pool.name,
+                    repo,
+                    run["id"],
+                    run.get("status"),
+                    len(found.ages),
+                )
+            scan += found
         return scan
 
     def _scan_run(

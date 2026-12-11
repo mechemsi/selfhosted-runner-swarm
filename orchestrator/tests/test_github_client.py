@@ -432,9 +432,10 @@ class TestQueuedCount:
         assert client.get_queued_count(pool) == 0
 
     def test_run_missing_from_status_listings_is_found_among_recent_runs(
-        self, pool: PoolConfig
+        self, pool: PoolConfig, caplog: pytest.LogCaptureFixture
     ) -> None:
         """cfieds 2026-12-10: every status listing came back empty for ~7 h while 14 jobs waited."""
+        caplog.set_level("INFO")
         empty = {"workflow_runs": []}
         client = _scan_client(
             {
@@ -454,6 +455,7 @@ class TestQueuedCount:
 
         assert client.get_queued_count(pool, jobs) == 2
         assert [job.job_id for job in jobs] == [11]
+        assert "test-repo run 3 (in_progress) has 1 queued job(s)" in caplog.text
 
     def test_recent_run_already_listed_by_status_is_counted_once(self, pool: PoolConfig) -> None:
         client = _scan_client(
