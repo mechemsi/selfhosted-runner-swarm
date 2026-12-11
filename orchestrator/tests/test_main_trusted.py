@@ -74,12 +74,19 @@ def test_counts_only_main_pushes_for_the_trusted_pool(
             {"jobs": [{"status": "queued", "labels": labels}]},
             {"workflow_runs": []},
             {"workflow_runs": []},
+            {"workflow_runs": [{"id": 1, "status": "queued"}]},
         ]
     )
     monkeypatch.setattr(client, "_get_shared", scan)
 
     assert client.get_queued_count(trusted) == expected
     assert "/actions/workflows/main-ci.yml/runs?" in scan.call_args_list[0].args[1]
+    # The unfiltered newest-runs check keeps the main-push filters and rescans no listed run.
+    assert (
+        scan.call_args_list[-1]
+        .args[1]
+        .endswith("/actions/workflows/main-ci.yml/runs?per_page=50&branch=main&event=push")
+    )
 
 
 def test_only_main_pushes_count_on_later_run_pages(
@@ -101,6 +108,7 @@ def test_only_main_pushes_count_on_later_run_pages(
             },
             queued_job,
             queued_job,
+            {"workflow_runs": []},
         ]
     )
     client = GitHubClient()

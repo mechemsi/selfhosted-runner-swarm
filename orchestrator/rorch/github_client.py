@@ -34,6 +34,16 @@ DEFAULT_MAX_CONCURRENT_REQUESTS = 8
 # already "queued" for a self-hosted label; leaving it out stranded those jobs forever.
 _ACTIVE_RUN_STATUSES = ("queued", "pending", "in_progress")
 _QUEUE_PAGE_SIZE = 50
+# GitHub's status-filtered run listings can leave a live run out for hours (cfieds,
+# 2026-12-06 and 2026-12-10: 14 jobs queued ~7 h while every listing above came back empty,
+# until a newer run's runners happened to take them). The newest runs, listed without a
+# status filter, are checked as well; a run that is not completed there gets its jobs read.
+_RECENT_RUNS_PATH = "runs?per_page=" + str(_QUEUE_PAGE_SIZE)
+# Runs found that way are followed by id until they complete, even once newer runs push them
+# off that page. Bounded per repo; the oldest ids go first.
+MAX_MISSED_RUNS_PER_REPO = 100
+# A followed run whose reads keep failing (deleted, or GitHub down) is given up after this long.
+MISSED_RUN_FOLLOW_SECONDS = 24 * 3600.0
 _RETRYABLE_READ_STATUS = {408, 500, 502, 503, 504}
 # Pools on one repository (CI, heavy, deploy, main lanes) tick together and used to scan it
 # once each. A scan response younger than this is reused, so the repo costs one scan per tick
@@ -122,6 +132,8 @@ class GitHubClient:
         self._conditional_cache: OrderedDict[tuple[bytes, str], ConditionalResponse] = OrderedDict()
         self._shared_scans: dict[tuple[bytes, str], tuple[float, Any]] = {}
         self._shared_scan_locks: dict[tuple[bytes, str], threading.Lock] = {}
+        # (token, listing path) -> {run id: monotonic time it was first missed}
+        self._missed_runs: dict[tuple[bytes, str], dict[int, float]] = {}
         self._last_mutation_at = 0.0
         self._last_remaining: int | None = None
         self._last_reset_at: float | None = None
@@ -519,7 +531,87 @@ class GitHubClient:
                     continue
                 seen.add(run["id"])
                 scan += self._scan_run(pool, repo, run, jobs)
+        return scan + self._scan_recent_runs(
+            pool, repo, f"{runs_path}/{_RECENT_RUNS_PATH}{filters}", seen, jobs
+        )
+
+    def _scan_recent_runs(
+        self,
+        pool: PoolConfig,
+        repo: str,
+        path: str,
+        seen: set[int],
+        jobs: list[JobInfo] | None,
+    ) -> QueueScan:
+        """Scan unfinished runs the status-filtered listings missed.
+
+        The newest runs come from one unfiltered page; a run found that way is remembered and
+        read by id on later ticks until it completes, so newer runs cannot push it out of sight.
+        Pools sharing the listing scan concurrently, so the remembered set only ever receives
+        this scan's additions and confirmed completions, never a wholesale replacement.
+        """
+        data = self._get_shared(pool.pat, path)
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        scan = QueueScan() if isinstance(runs, list) else QueueScan(failed=1)
+        key = (hashlib.sha256(pool.pat.encode()).digest(), path)
+        now = self._monotonic()
+        with self._state_lock:
+            followed = dict(self._missed_runs.get(key, {}))
+        added: set[int] = set()
+        done: set[int] = set()
+        on_page: set[int] = set()
+        for run in runs if isinstance(runs, list) else []:
+            on_page.add(run["id"])
+            if run.get("status") == "completed":
+                done.add(run["id"])
+            elif run["id"] not in seen:
+                seen.add(run["id"])
+                added.add(run["id"])
+                scan += self._scan_missed_run(pool, repo, run, jobs)
+        for run_id in sorted(set(followed) - on_page - seen):
+            run = self._get_shared(pool.pat, f"/repos/{pool.owner}/{repo}/actions/runs/{run_id}")
+            if isinstance(run, dict) and run.get("status") == "completed":
+                done.add(run_id)
+            elif isinstance(run, dict):
+                seen.add(run_id)
+                scan += self._scan_missed_run(pool, repo, run, jobs)
+            else:
+                # Kept for the next tick: a failed read is not a finished run.
+                scan += QueueScan(failed=1)
+                if now - followed[run_id] >= MISSED_RUN_FOLLOW_SECONDS:
+                    done.add(run_id)
+        self._update_missed_runs(key, added, done, now)
         return scan
+
+    def _update_missed_runs(
+        self, key: tuple[bytes, str], added: set[int], done: set[int], now: float
+    ) -> None:
+        with self._state_lock:
+            current = self._missed_runs.setdefault(key, {})
+            for run_id in added:
+                current.setdefault(run_id, now)
+            for run_id in done:
+                current.pop(run_id, None)
+            for run_id in sorted(current)[:-MAX_MISSED_RUNS_PER_REPO]:
+                del current[run_id]
+            if not current:
+                del self._missed_runs[key]
+
+    def _scan_missed_run(
+        self, pool: PoolConfig, repo: str, run: dict[str, Any], jobs: list[JobInfo] | None
+    ) -> QueueScan:
+        found = self._scan_run(pool, repo, run, jobs)
+        if found.ages:
+            log.info(
+                "[%s] %s run %s (%s) has %d queued job(s) but is missing from GitHub's "
+                "status listings",
+                pool.name,
+                repo,
+                run["id"],
+                run.get("status"),
+                len(found.ages),
+            )
+        return found
 
     def _scan_run(
         self, pool: PoolConfig, repo: str, run: dict[str, Any], jobs: list[JobInfo] | None
