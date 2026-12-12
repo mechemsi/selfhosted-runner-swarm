@@ -54,7 +54,10 @@ link_shared() {
 }
 
 # Private caches whose runner is gone: each runner holds an exclusive flock on
-# ROOT/<name>.lock for its lifetime, so a lock we can take is an abandoned one.
+# ROOT/<name>.lock for its lifetime (taken before the file gets that name), so
+# a lock we can take is an abandoned one. A cache that cannot be removed (a
+# container job left root-owned files) keeps its lock file for the next try and
+# never stops a runner from starting.
 sweep() {
     local root="$1" lock
     [[ -d "$root" ]] || return 0
@@ -62,10 +65,16 @@ sweep() {
         [[ -f "$lock" ]] || continue
         (
             exec 7<>"$lock" && flock -n 7 || exit 0
-            rm -rf -- "${lock%.lock}"
-            rm -f -- "$lock"
-        )
+            dir="${lock%.lock}"
+            if rm -rf -- "$dir" 2>/dev/null || sudo -n rm -rf -- "$dir" 2>/dev/null; then
+                rm -f -- "$lock"
+            else
+                echo "WARN: stale private toolcache not removed: $dir" >&2
+            fi
+        ) || true
     done
+    # hidden lock files of runners that died between open and rename
+    find "$root" -maxdepth 1 -name '.*.lock.new' -mmin +60 -delete 2>/dev/null || true
 }
 
 # Every version this runner installed itself (a real folder with its marker)

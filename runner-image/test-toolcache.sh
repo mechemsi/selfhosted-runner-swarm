@@ -35,6 +35,8 @@ test "${RUNNER_TOOL_CACHE}" = "${RORCH_PRIVATE_TOOLCACHE}"
 test "${ACTIONS_RUNNER_HOOK_JOB_COMPLETED}" = /usr/local/bin/rorch-toolcache.sh
 test -w "${RUNNER_TOOL_CACHE}/node"
 case "${RUNNER_TOOL_CACHE}" in /opt/hostedtoolcache/.rorch-private/*) ;; *) exit 1 ;; esac
+test "$(stat -c %a "${RUNNER_TOOL_CACHE}")" = 755
+test -f "${RUNNER_TOOL_CACHE}.lock"
 for marker in "${RORCH_SHARED_TOOLCACHE}"/node/*/x64.complete; do
     rel="${marker#"${RORCH_SHARED_TOOLCACHE}"/}"
     test -f "${RUNNER_TOOL_CACHE}/${rel}"

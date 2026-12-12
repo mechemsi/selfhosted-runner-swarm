@@ -134,9 +134,14 @@ sudo chown runner:runner -- "$PRIVATE_ROOT"
 export RORCH_SHARED_TOOLCACHE="$TOOLCACHE"
 export RORCH_PRIVATE_TOOLCACHE
 RORCH_PRIVATE_TOOLCACHE=$(mktemp -d -- "$PRIVATE_ROOT/${RUNNER_NAME//[^A-Za-z0-9_.-]/_}.XXXXXX")
-exec 8>"$RORCH_PRIVATE_TOOLCACHE.lock"
+# 0755: container jobs may run as another non-root UID and must reach the tools
+chmod 0755 -- "$RORCH_PRIVATE_TOOLCACHE"
+# Locked under a hidden name, then renamed: the sweep only ever sees held locks.
+exec 8>"$PRIVATE_ROOT/.${RORCH_PRIVATE_TOOLCACHE##*/}.lock.new"
 flock -x 8
-/usr/local/bin/rorch-toolcache.sh sweep "$PRIVATE_ROOT"
+mv -T -- "$PRIVATE_ROOT/.${RORCH_PRIVATE_TOOLCACHE##*/}.lock.new" "$RORCH_PRIVATE_TOOLCACHE.lock"
+/usr/local/bin/rorch-toolcache.sh sweep "$PRIVATE_ROOT" ||
+    echo "WARN: stale private toolcaches not swept; the next runner tries again"
 /usr/local/bin/rorch-toolcache.sh link "$RORCH_SHARED_TOOLCACHE" "$RORCH_PRIVATE_TOOLCACHE"
 export RUNNER_TOOL_CACHE="$RORCH_PRIVATE_TOOLCACHE" AGENT_TOOLSDIRECTORY="$RORCH_PRIVATE_TOOLCACHE"
 # Publishing only pays where the shared cache outlives the runner (the host

@@ -86,4 +86,16 @@ exec 8>&-
 bash "$script" sweep "$pr"
 test ! -e "$pr/live.x"
 
+# A cache it cannot remove keeps its lock file and does not fail the sweep.
+mkdir -p "$pr/stuck.x/ro"
+touch "$pr/stuck.x/ro/f" "$pr/stuck.x.lock"
+chmod a-w "$pr/stuck.x/ro"
+if [[ "$(id -u)" != 0 ]] && ! sudo -n true 2>/dev/null; then
+    bash "$script" sweep "$pr" 2>/dev/null
+    test -f "$pr/stuck.x.lock"
+fi
+chmod u+w "$pr/stuck.x/ro"
+bash "$script" sweep "$pr"
+test ! -e "$pr/stuck.x" -a ! -e "$pr/stuck.x.lock"
+
 echo "private toolcache: ok"
