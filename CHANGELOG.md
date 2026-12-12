@@ -1,3 +1,9 @@
+## [1.8.3](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.2...v1.8.3) (2026-12-12)
+
+### Bug Fixes
+
+* **scan:** ignore linux-libc-dev in the image scans until 2027-03-12 ([#72](https://github.com/mechemsi/selfhosted-runner-swarm/issues/72)) ([62b7c1a](https://github.com/mechemsi/selfhosted-runner-swarm/commit/62b7c1a299acd817b8dbf16e2d35ca5778edaa59))
+
 ## [1.8.2](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.1...v1.8.2) (2026-12-11)
 
 ### Bug Fixes
