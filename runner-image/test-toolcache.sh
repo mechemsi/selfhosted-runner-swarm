@@ -31,8 +31,15 @@ cat > run.sh <<'RUNNER'
 #!/bin/sh
 set -eu
 test "${RUNNER_TOOL_CACHE}" = "${AGENT_TOOLSDIRECTORY}"
+test "${RUNNER_TOOL_CACHE}" = "${RORCH_PRIVATE_TOOLCACHE}"
+test "${ACTIONS_RUNNER_HOOK_JOB_COMPLETED}" = /usr/local/bin/rorch-toolcache.sh
 test -w "${RUNNER_TOOL_CACHE}/node"
-printf '%s\n' "${RUNNER_TOOL_CACHE}" > toolcache-root
+for marker in "${RORCH_SHARED_TOOLCACHE}"/node/*/x64.complete; do
+    rel="${marker#"${RORCH_SHARED_TOOLCACHE}"/}"
+    test "$(readlink "${RUNNER_TOOL_CACHE}/${rel%.complete}")" = "${marker%.complete}"
+    test -f "${RUNNER_TOOL_CACHE}/${rel}"
+done
+printf '%s\n' "${RORCH_SHARED_TOOLCACHE}" > toolcache-root
 RUNNER
 chmod 0755 run.sh
 export RORCH_JIT_CONFIG=test RORCH_NO_DOCKER=1 RUNNER_NAME=toolcache-test

@@ -214,6 +214,7 @@ RUN curl -fsSL -o /tmp/gitea-runner.xz \
     && rm -f /tmp/gitea-runner
 
 COPY entrypoint.sh /entrypoint.sh
+COPY --chmod=0755 toolcache.sh /usr/local/bin/rorch-toolcache.sh
 COPY --chmod=0755 main-trusted-entrypoint.sh /main-trusted-entrypoint.sh
 # 0755, not `chmod +x`. COPY preserves the host file's mode, and `+x` only adds
 # the execute bit — a host file at 0600 becomes 0711, which bash cannot run as

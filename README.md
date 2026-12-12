@@ -501,6 +501,15 @@ pools pinned to different revisions can run at the same time. Older images can
 keep using the flat cache. Each new revision starts with a fresh cache, and its
 directory stays on disk for reuse or rollback.
 
+Setup actions do not use that shared directory directly. A setup action that
+installs a version deletes its folder and copies it again, so parallel jobs
+installing the same new release deleted each other's copy mid-job (nordftp2,
+Go 1.26.12, 2026-12-12: `Command failed:  version`, `go: command not found`).
+Each runner gets its own toolcache (`~/.rorch-toolcache`, `runner-image/toolcache.sh`):
+every complete shared version is linked into it, a version a job installs stays
+private, and the job-completed hook publishes it into the shared directory with a
+rename under a lock. Test: `bash runner-image/test-toolcache-private.sh`.
+
 ### PHP in the runner image
 
 `shivammathur/setup-php` on a self-hosted runner installs PHP with apt from the ondrej/php

@@ -118,6 +118,16 @@ warm_cache_version() (
     done
 )
 
+# ── Private toolcache over the shared one (toolcache.sh) ─────────────────────
+# Setup actions delete and recopy a version they install; in the shared cache
+# that broke parallel jobs installing the same new release. This runner's own
+# cache links every complete shared version and publishes new ones at job end.
+export RORCH_SHARED_TOOLCACHE="$TOOLCACHE"
+export RORCH_PRIVATE_TOOLCACHE="$HOME/.rorch-toolcache"
+/usr/local/bin/rorch-toolcache.sh link "$RORCH_SHARED_TOOLCACHE" "$RORCH_PRIVATE_TOOLCACHE"
+export RUNNER_TOOL_CACHE="$RORCH_PRIVATE_TOOLCACHE" AGENT_TOOLSDIRECTORY="$RORCH_PRIVATE_TOOLCACHE"
+export ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/rorch-toolcache.sh
+
 RUNNER_LABELS="${RUNNER_LABELS:-self-hosted,linux,x64,docker}"
 RUNNER_GROUP="${RUNNER_GROUP:-Default}"
 GITHUB_BASE="https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}"
