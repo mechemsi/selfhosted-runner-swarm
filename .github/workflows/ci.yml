@@ -215,6 +215,9 @@ jobs:
       - name: Build checks (runner image)
         run: docker buildx build --check ./runner-image
 
+      - name: Private toolcache under parallel installs
+        run: bash runner-image/test-toolcache-private.sh
+
       # Advisory: the runner image deliberately keeps build-essential and pins
       # apt versions loosely. Promote once the reported findings are triaged.
       - name: Hadolint (orchestrator)

@@ -31,8 +31,26 @@ cat > run.sh <<'RUNNER'
 #!/bin/sh
 set -eu
 test "${RUNNER_TOOL_CACHE}" = "${AGENT_TOOLSDIRECTORY}"
+test "${RUNNER_TOOL_CACHE}" = "${RORCH_PRIVATE_TOOLCACHE}"
+test "${ACTIONS_RUNNER_HOOK_JOB_COMPLETED}" = /usr/local/bin/rorch-toolcache.sh
 test -w "${RUNNER_TOOL_CACHE}/node"
-printf '%s\n' "${RUNNER_TOOL_CACHE}" > toolcache-root
+case "${RUNNER_TOOL_CACHE}" in /opt/hostedtoolcache/.rorch-private/*) ;; *) exit 1 ;; esac
+test "$(stat -c %a "${RUNNER_TOOL_CACHE}")" = 755
+test -f "${RUNNER_TOOL_CACHE}.lock"
+for marker in "${RORCH_SHARED_TOOLCACHE}"/node/*/x64.complete; do
+    rel="${marker#"${RORCH_SHARED_TOOLCACHE}"/}"
+    test -f "${RUNNER_TOOL_CACHE}/${rel}"
+    test -f "${RUNNER_TOOL_CACHE}/${rel%.complete}.rorch-linked"
+    # a hard link, or a copy where the kernel refuses one (protected_hardlinks:
+    # this test leaves root-owned files in the shared cache)
+    cmp "${RUNNER_TOOL_CACHE}/${rel%.complete}/bin/node" "${marker%.complete}/bin/node"
+done
+# A container job mounts only this folder: a copy of it alone must still run Node.
+alone="$(mktemp -d)"
+cp -a "${RUNNER_TOOL_CACHE}/." "${alone}/"
+"${alone}"/node/*/x64/bin/node --version
+rm -rf "${alone}"
+printf '%s\n' "${RORCH_SHARED_TOOLCACHE}" > toolcache-root
 RUNNER
 chmod 0755 run.sh
 export RORCH_JIT_CONFIG=test RORCH_NO_DOCKER=1 RUNNER_NAME=toolcache-test

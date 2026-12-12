@@ -60,7 +60,11 @@ done
 # select the cache. A hidden directory keeps it out of legacy toolcache globs.
 readonly STAGING="/opt/toolcache-staging"
 node_revision=$(cd "$STAGING" && sha256sum node/*/x64/.rorch-revision)
-cache_key=$(sha256sum <<< "$node_revision")
+# The layout version keeps runners that write the shared cache directly (before
+# toolcache.sh) in their own namespace during a rolling upgrade: they delete and
+# recopy versions in place, which only the private caches tolerate.
+readonly TOOLCACHE_LAYOUT=2
+cache_key=$(printf 'layout %s\n%s\n' "$TOOLCACHE_LAYOUT" "$node_revision" | sha256sum)
 readonly TOOLCACHE="/opt/hostedtoolcache/.rorch-${cache_key%% *}"
 export RUNNER_TOOL_CACHE="$TOOLCACHE" AGENT_TOOLSDIRECTORY="$TOOLCACHE"
 
@@ -117,6 +121,34 @@ warm_cache_version() (
         fi
     done
 )
+
+# ── Private toolcache over the shared one (toolcache.sh) ─────────────────────
+# Setup actions delete and recopy a version they install; in the shared cache
+# that broke parallel jobs installing the same new release. This runner's own
+# cache, under /opt/hostedtoolcache so container jobs can mount it, holds hard
+# links of every complete shared version. Its lock (fd 8, inherited by the
+# agent) marks it in use; a free lock lets the next runner's sweep remove it.
+readonly PRIVATE_ROOT="/opt/hostedtoolcache/.rorch-private"
+sudo mkdir -p -- "$PRIVATE_ROOT"
+sudo chown runner:runner -- "$PRIVATE_ROOT"
+export RORCH_SHARED_TOOLCACHE="$TOOLCACHE"
+export RORCH_PRIVATE_TOOLCACHE
+RORCH_PRIVATE_TOOLCACHE=$(mktemp -d -- "$PRIVATE_ROOT/${RUNNER_NAME//[^A-Za-z0-9_.-]/_}.XXXXXX")
+# 0755: container jobs may run as another non-root UID and must reach the tools
+chmod 0755 -- "$RORCH_PRIVATE_TOOLCACHE"
+# Locked under a hidden name, then renamed: the sweep only ever sees held locks.
+exec 8>"$PRIVATE_ROOT/.${RORCH_PRIVATE_TOOLCACHE##*/}.lock.new"
+flock -x 8
+mv -T -- "$PRIVATE_ROOT/.${RORCH_PRIVATE_TOOLCACHE##*/}.lock.new" "$RORCH_PRIVATE_TOOLCACHE.lock"
+/usr/local/bin/rorch-toolcache.sh sweep "$PRIVATE_ROOT" ||
+    echo "WARN: stale private toolcaches not swept; the next runner tries again"
+/usr/local/bin/rorch-toolcache.sh link "$RORCH_SHARED_TOOLCACHE" "$RORCH_PRIVATE_TOOLCACHE"
+export RUNNER_TOOL_CACHE="$RORCH_PRIVATE_TOOLCACHE" AGENT_TOOLSDIRECTORY="$RORCH_PRIVATE_TOOLCACHE"
+# Publishing only pays where the shared cache outlives the runner (the host
+# bind mount); isolated and main-trusted runners keep their installs private.
+if mountpoint -q /opt/hostedtoolcache && [[ "${RORCH_TOOLCACHE_EPHEMERAL:-}" != "1" ]]; then
+    export ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/rorch-toolcache.sh
+fi
 
 RUNNER_LABELS="${RUNNER_LABELS:-self-hosted,linux,x64,docker}"
 RUNNER_GROUP="${RUNNER_GROUP:-Default}"
