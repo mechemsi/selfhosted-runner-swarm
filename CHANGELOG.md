@@ -1,3 +1,9 @@
+## [1.8.4](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.3...v1.8.4) (2026-12-12)
+
+### Bug Fixes
+
+* **runner:** give each runner a private toolcache over the shared one ([#74](https://github.com/mechemsi/selfhosted-runner-swarm/issues/74)) ([659205a](https://github.com/mechemsi/selfhosted-runner-swarm/commit/659205a2e73cd374b1b83605394d4fb493f83646))
+
 ## [1.8.3](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.2...v1.8.3) (2026-12-12)
 
 ### Bug Fixes

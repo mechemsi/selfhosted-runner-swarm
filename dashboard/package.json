@@ -1,6 +1,6 @@
 {
   "name": "rorch-dashboard",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "private": true,
   "description": "Authenticated gateway and UI for the rorch orchestrator API",
   "scripts": {
