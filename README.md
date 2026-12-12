@@ -505,10 +505,16 @@ Setup actions do not use that shared directory directly. A setup action that
 installs a version deletes its folder and copies it again, so parallel jobs
 installing the same new release deleted each other's copy mid-job (nordftp2,
 Go 1.26.12, 2026-12-12: `Command failed:  version`, `go: command not found`).
-Each runner gets its own toolcache (`~/.rorch-toolcache`, `runner-image/toolcache.sh`):
-every complete shared version is linked into it, a version a job installs stays
-private, and the job-completed hook publishes it into the shared directory with a
-rename under a lock. Test: `bash runner-image/test-toolcache-private.sh`.
+Each runner gets its own toolcache (`/opt/hostedtoolcache/.rorch-private/<runner>.<random>`,
+`runner-image/toolcache.sh`), visible to the Docker daemon so container jobs can mount it:
+every complete shared version is hard-linked into it (copied where the kernel refuses a link),
+a version a job installs stays private, and on runners with the host toolcache mount the
+job-completed hook publishes it into the shared directory with a rename under a lock.
+Isolated and main-trusted runners skip publishing. A runner holds a lock on its private cache
+for its lifetime; the next runner to start removes caches whose lock is free. The shared key
+includes a layout version, so runners from before this change keep writing their own
+namespace during a rolling upgrade.
+Test: `bash runner-image/test-toolcache-private.sh`.
 
 ### PHP in the runner image
 

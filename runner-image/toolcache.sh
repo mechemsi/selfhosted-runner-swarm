@@ -13,21 +13,29 @@
 # `go: command not found` while four jobs installed Go 1.26.12 at once
 # (2026-12-12, runner-pve3).
 #
-# Each runner therefore gets its own toolcache. Every completed version of the
-# shared cache is linked into it, so nothing is downloaded twice; a version a
-# job installs stays private until the job ends, and the job-completed hook then
-# publishes it with a rename, so the shared cache only ever holds whole copies.
+# Each runner therefore gets its own toolcache, a folder under the host-mounted
+# /opt/hostedtoolcache (the runner mounts the tools directory into container
+# jobs, so the Docker daemon must see it). Every completed shared version is
+# hard-linked into it: real files inside the mounted tree, nothing to download,
+# and a shared folder deleted later leaves the linked files in place. A version
+# a job installs stays private until the job ends; on runners whose toolcache
+# outlives them, the job-completed hook then publishes it with a rename, so the
+# shared cache only ever holds whole copies.
 #
 #   toolcache.sh link SHARED PRIVATE     at startup, before the agent runs
 #   toolcache.sh publish SHARED PRIVATE  at the end of the job
+#   toolcache.sh sweep ROOT              remove private caches of runners that
+#                                        are gone (their lock is free)
 #   toolcache.sh                         the job-completed hook (ACTIONS_RUNNER_HOOK_JOB_COMPLETED):
 #                                        publish RORCH_PRIVATE_TOOLCACHE into RORCH_SHARED_TOOLCACHE,
 #                                        never failing the job it follows
 
 set -euo pipefail
 
-# PRIVATE/<tool>/<version>/<arch> -> SHARED/..., with the .complete marker the
-# setup actions look for. A partial shared copy (no marker) is left out.
+# SHARED/<tool>/<version>/<arch> hard-linked into PRIVATE (a copy where links
+# are refused), with the .complete marker the setup actions look for and a
+# .rorch-linked marker so publish leaves it alone. A partial shared copy (no
+# marker) is left out.
 link_shared() {
     local shared="$1" private="$2" marker rel
     mkdir -p -- "$private"
@@ -35,17 +43,29 @@ link_shared() {
     while IFS= read -r -d '' marker; do
         rel="${marker#"$shared"/}"
         rel="${rel%.complete}"
-        [[ -d "$shared/$rel" && ! -L "$shared/$rel" ]] || continue
-        if [[ -L "$private/$rel" ]]; then  # a link into another revision's cache is replaced
-            [[ "$(readlink -- "$private/$rel")" == "$shared/$rel" ]] && continue
-            rm -f -- "$private/$rel"
-        elif [[ -e "$private/$rel" ]]; then
-            continue
-        fi
+        [[ -d "$shared/$rel" && ! -L "$shared/$rel" && ! -e "$private/$rel" ]] || continue
         mkdir -p -- "$(dirname -- "$private/$rel")"
-        ln -s -- "$shared/$rel" "$private/$rel"
-        touch -- "$private/$rel.complete"
+        if ! cp -al -- "$shared/$rel" "$private/$rel" 2>/dev/null; then
+            rm -rf -- "${private:?}/$rel"
+            cp -a --reflink=auto -- "$shared/$rel" "$private/$rel" || { rm -rf -- "${private:?}/$rel"; continue; }
+        fi
+        touch -- "$private/$rel.rorch-linked" "$private/$rel.complete"
     done < <(find "$shared" -mindepth 3 -maxdepth 3 -name '*.complete' -path "$shared/[!.]*" -print0)
+}
+
+# Private caches whose runner is gone: each runner holds an exclusive flock on
+# ROOT/<name>.lock for its lifetime, so a lock we can take is an abandoned one.
+sweep() {
+    local root="$1" lock
+    [[ -d "$root" ]] || return 0
+    for lock in "$root"/*.lock; do
+        [[ -f "$lock" ]] || continue
+        (
+            exec 7<>"$lock" && flock -n 7 || exit 0
+            rm -rf -- "${lock%.lock}"
+            rm -f -- "$lock"
+        )
+    done
 }
 
 # Every version this runner installed itself (a real folder with its marker)
@@ -57,7 +77,7 @@ publish() {
     while IFS= read -r -d '' marker; do
         rel="${marker#"$private"/}"
         rel="${rel%.complete}"
-        [[ -d "$private/$rel" && ! -L "$private/$rel" && ! -f "$shared/$rel.complete" ]] || continue
+        [[ -d "$private/$rel" && ! -L "$private/$rel" && ! -f "$private/$rel.rorch-linked" && ! -f "$shared/$rel.complete" ]] || continue
         publish_one "$shared" "$private" "$rel" || failed=1
     done < <(find "$private" -mindepth 3 -maxdepth 3 -name '*.complete' -print0)
     return "$failed"
@@ -89,8 +109,9 @@ publish_one() {
 case "${1:-}" in
     link) link_shared "${2:?shared toolcache}" "${3:?private toolcache}" ;;
     publish) publish "${2:?shared toolcache}" "${3:?private toolcache}" ;;
+    sweep) sweep "${2:?private toolcache root}" ;;
     "")
         publish "${RORCH_SHARED_TOOLCACHE:?}" "${RORCH_PRIVATE_TOOLCACHE:?}" ||
             echo "WARN: toolcache not published; the next job downloads it again" ;;
-    *) echo "usage: toolcache.sh link|publish SHARED PRIVATE" >&2; exit 2 ;;
+    *) echo "usage: toolcache.sh link|publish SHARED PRIVATE, or sweep ROOT" >&2; exit 2 ;;
 esac

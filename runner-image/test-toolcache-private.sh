@@ -32,8 +32,9 @@ install() {  # what @actions/tool-cache does: delete the folder, copy, mark comp
 
 for r in a b c d; do
     bash "$script" link "$shared" "$root/$r"
-    test "$(readlink "$root/$r/go/1.26.11/x64")" = "$shared/go/1.26.11/x64"
-    test -f "$root/$r/go/1.26.11/x64.complete"
+    test ! -L "$root/$r/go/1.26.11/x64"  # real files: a container job mounts only this folder
+    test "$(stat -c %i "$root/$r/go/1.26.11/x64/bin/go")" = "$(stat -c %i "$shared/go/1.26.11/x64/bin/go")"
+    test -f "$root/$r/go/1.26.11/x64.complete" -a -f "$root/$r/go/1.26.11/x64.rorch-linked"
     test ! -e "$root/$r/go/1.26.12"  # unfinished: not linked, the job installs it
 done
 
@@ -53,11 +54,14 @@ test "$(find "$shared/go/1.26.12/x64" -type f | wc -l)" = 201
 test -z "$(find "$shared" -name '.publish.*')"
 test "$(cat "$shared/go/1.26.11/x64/bin/go")" = old  # a linked version is never copied back
 
-# The next runner links the published copy; a stale link to another revision is replaced.
-mkdir -p "$root/e/go/1.26.12" "$root/other"
-ln -s "$root/other" "$root/e/go/1.26.12/x64"
+# The next runner links the published copy.
 bash "$script" link "$shared" "$root/e"
-test "$(readlink "$root/e/go/1.26.12/x64")" = "$shared/go/1.26.12/x64"
+test "$(stat -c %i "$root/e/go/1.26.12/x64/bin/go")" = "$(stat -c %i "$shared/go/1.26.12/x64/bin/go")"
+
+# A legacy writer deleting and recopying a shared version does not touch the
+# files a runner already linked.
+rm -rf "$shared/go/1.26.11/x64"
+test "$(cat "$root/a/go/1.26.11/x64/bin/go")" = old
 
 # Publishing again changes nothing.
 before="$(stat -c %i "$shared/go/1.26.12/x64")"
@@ -69,5 +73,17 @@ RORCH_SHARED_TOOLCACHE="$root/missing" RORCH_PRIVATE_TOOLCACHE="$root/a" bash "$
 mkdir -p "$root/broken" "$root/f/go/9.9.9/x64" && touch "$root/broken/go" "$root/f/go/9.9.9/x64.complete"
 out=$(RORCH_SHARED_TOOLCACHE="$root/broken" RORCH_PRIVATE_TOOLCACHE="$root/f" bash "$script" 2>/dev/null)
 grep -q "^WARN: toolcache not published" <<< "$out"
+
+# The sweep removes the caches of runners that are gone, never a live one.
+pr="$root/private"
+mkdir -p "$pr/live.x" "$pr/gone.x"
+touch "$pr/gone.x.lock"
+exec 8>"$pr/live.x.lock"
+flock -x 8
+bash "$script" sweep "$pr"
+test -d "$pr/live.x" -a ! -e "$pr/gone.x" -a ! -e "$pr/gone.x.lock"
+exec 8>&-
+bash "$script" sweep "$pr"
+test ! -e "$pr/live.x"
 
 echo "private toolcache: ok"
