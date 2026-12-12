@@ -5,6 +5,7 @@
 # finding that has a fix upstream which we cannot take yet. Every entry is
 # scoped to the paths it covers, says why, and expires one month out, so the
 # question is asked again instead of the exception living forever.
+# Package-wide exceptions (owner-approved only) live in .trivyignore.rego.
 
 vulnerabilities:
   # docker-buildx: Docker's newest buildx (v0.37.2, and its main branch on

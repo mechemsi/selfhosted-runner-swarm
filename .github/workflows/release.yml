@@ -243,6 +243,8 @@ jobs:
   # Blocking: CRITICAL with a fix available. Advisory: HIGH. Unfixed findings
   # are dropped by ignore-unfixed; any fixable one we cannot take yet goes in
   # .trivyignore.yaml with a statement and an expired_at, never a blanket rule.
+  # A package-wide exception (owner-approved) goes in .trivyignore.rego with a
+  # reason and a review date; it is loaded for the runner image only.
   image-scan:
     name: image-scan (${{ matrix.image }})
     needs: [release, image-push]
@@ -257,7 +259,7 @@ jobs:
       matrix:
         image: [orchestrator, dashboard, runner]
     steps:
-      # Only for .trivyignore.yaml, read from the released tag.
+      # Only for .trivyignore.yaml and .trivyignore.rego, read from the released tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: v${{ needs.release.outputs.version }}
@@ -288,6 +290,7 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
+          ignore-policy: ${{ matrix.image == 'runner' && '.trivyignore.rego' || '' }}
           exit-code: '0'
           cache: 'false'
 
@@ -298,6 +301,7 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
+          ignore-policy: ${{ matrix.image == 'runner' && '.trivyignore.rego' || '' }}
           exit-code: '1'
           cache: 'false'
           skip-setup-trivy: true
