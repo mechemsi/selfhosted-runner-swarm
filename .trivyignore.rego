@@ -1,5 +1,6 @@
 # Package-wide Trivy exception, next to .trivyignore.yaml (which can only name
-# single advisory IDs). Read by every image scan in ci.yml and release.yml.
+# single advisory IDs). Loaded only by the runner-image scans in ci.yml
+# (docker-build-scan) and release.yml (matrix image runner).
 #
 # linux-libc-dev from Ubuntu (runner image): Ubuntu's kernel headers for building against
 # the kernel ABI; the package ships no kernel and no running code. A container

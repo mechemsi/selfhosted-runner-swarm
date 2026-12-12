@@ -348,8 +348,8 @@ jobs:
   # has already published it. The runner image takes ~16 minutes to build, so
   # it is scanned in the opt-in docker-build-scan job above instead.
   # Blocking on CRITICAL with a fix available; HIGH is advisory. Exceptions
-  # live in .trivyignore.yaml, each with a statement and an expired_at, and
-  # package-wide ones in .trivyignore.rego, each with a review date.
+  # live in .trivyignore.yaml, each with a statement and an expired_at. The
+  # package-wide .trivyignore.rego is for the runner image only (docker-build-scan).
   image-scan:
     name: image-scan (${{ matrix.image }})
     needs: changes
@@ -383,7 +383,6 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
-          ignore-policy: .trivyignore.rego
           exit-code: '0'
           cache: 'false'
 
@@ -394,7 +393,6 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
-          ignore-policy: .trivyignore.rego
           exit-code: '1'
           cache: 'false'
           skip-setup-trivy: true
