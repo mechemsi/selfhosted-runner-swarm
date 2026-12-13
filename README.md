@@ -501,20 +501,30 @@ pools pinned to different revisions can run at the same time. Older images can
 keep using the flat cache. Each new revision starts with a fresh cache, and its
 directory stays on disk for reuse or rollback.
 
-Setup actions do not use that shared directory directly. A setup action that
-installs a version deletes its folder and copies it again, so parallel jobs
-installing the same new release deleted each other's copy mid-job (nordftp2,
-Go 1.26.12, 2026-12-12: `Command failed:  version`, `go: command not found`).
-Each runner gets its own toolcache (`/opt/hostedtoolcache/.rorch-private/<runner>.<random>`,
-`runner-image/toolcache.sh`), visible to the Docker daemon so container jobs can mount it:
-every complete shared version is hard-linked into it (copied where the kernel refuses a link),
-a version a job installs stays private, and on runners with the host toolcache mount the
-job-completed hook publishes it into the shared directory with a rename under a lock.
-Isolated and main-trusted runners skip publishing. A runner holds a lock on its private cache
-for its lifetime; the next runner to start removes caches whose lock is free. The shared key
-includes a layout version, so runners from before this change keep writing their own
-namespace during a rolling upgrade.
-Test: `bash runner-image/test-toolcache-private.sh`.
+#### Rolling back the v1.8.4 private toolcache
+
+Use `fix(runner): restore the shared toolcache` as the squash commit subject
+so semantic-release creates the patch tag that the release workflow uses to
+build the rollback runner image.
+
+Before resuming normal traffic on each host, warm the Go versions used by its
+workflows. Keep other jobs off the target shared cache while warming it. Run
+one job at a time on the rollback image, using the same `actions/setup-go`
+inputs as the affected workflows. Record the exact version reported by
+`go version` and confirm that the next run of `actions/setup-go` reports a
+toolcache hit for that version. Repeat on each Docker host for every staged
+Node/npm revision in use.
+Prewarming covers those versions only. A later concurrent cache miss can still
+race, because the startup lock is released before setup actions run.
+
+After disabling provisioning of v1.8.4 runner images, including any pinned
+pools, wait for every runner using a private toolcache on the host mount to
+exit. Verify this across all pools and orchestrators sharing that mount.
+Then run this on each Docker host that used the v1.8.4 private cache:
+
+```bash
+sudo rm -rf -- /opt/hostedtoolcache/.rorch-private
+```
 
 ### PHP in the runner image
 
