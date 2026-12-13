@@ -1,3 +1,9 @@
+## [1.8.5](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.4...v1.8.5) (2026-12-13)
+
+### Bug Fixes
+
+* revert private toolcache per runner ([#74](https://github.com/mechemsi/selfhosted-runner-swarm/issues/74)) ([1589585](https://github.com/mechemsi/selfhosted-runner-swarm/commit/1589585e82bc63518c4bfe4f59b366372e79b549))
+
 ## [1.8.4](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.3...v1.8.4) (2026-12-12)
 
 ### Bug Fixes
