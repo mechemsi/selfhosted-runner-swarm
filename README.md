@@ -503,20 +503,28 @@ directory stays on disk for reuse or rollback.
 
 #### Rolling back the v1.8.4 private toolcache
 
+Use `fix(runner): restore the shared toolcache` as the squash commit subject
+so semantic-release creates the patch tag that the release workflow uses to
+build the rollback runner image.
+
 Before resuming normal traffic on each host, warm the Go versions used by its
 workflows. Keep other jobs off the target shared cache while warming it. Run
 one job at a time on the rollback image, using the same `actions/setup-go`
-inputs as the affected workflows. Verify that `go version` reports the
-expected version and that a second run finds it in the toolcache. Repeat for
-each staged Node/npm revision in use.
+inputs as the affected workflows. Record the exact version reported by
+`go version` and confirm that the next run of `actions/setup-go` reports a
+toolcache hit for that version. Repeat on each Docker host for every staged
+Node/npm revision in use.
 Prewarming covers those versions only. A later concurrent cache miss can still
 race, because the startup lock is released before setup actions run.
 
 After disabling provisioning of v1.8.4 runner images, including any pinned
 pools, wait for every runner using a private toolcache on the host mount to
 exit. Verify this across all pools and orchestrators sharing that mount.
-Then remove `/opt/hostedtoolcache/.rorch-private` on that Docker host if it
-exists. Leave the revision-keyed shared caches in place.
+Then run this on each Docker host that used the v1.8.4 private cache:
+
+```bash
+sudo rm -rf -- /opt/hostedtoolcache/.rorch-private
+```
 
 ### PHP in the runner image
 
