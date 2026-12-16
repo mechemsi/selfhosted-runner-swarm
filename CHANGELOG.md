@@ -1,3 +1,9 @@
+## [1.8.6](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.5...v1.8.6) (2026-12-16)
+
+### Bug Fixes
+
+* **runner:** bump agent to 2.339.0 ([#79](https://github.com/mechemsi/selfhosted-runner-swarm/issues/79)) ([d82a84f](https://github.com/mechemsi/selfhosted-runner-swarm/commit/d82a84fbc5f4d4d292220164d52ca75e5cc93f3d)), closes [actions/runner#4836](https://github.com/actions/runner/issues/4836) [#77](https://github.com/mechemsi/selfhosted-runner-swarm/issues/77)
+
 ## [1.8.5](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.4...v1.8.5) (2026-12-13)
 
 ### Bug Fixes
