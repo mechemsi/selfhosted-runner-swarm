@@ -10,7 +10,7 @@ SHELL := /usr/bin/env bash
 COMPOSE      := docker compose
 PY_IMAGE     := python:3.12
 ORCHESTRATOR := $(CURDIR)/orchestrator
-RUNNER_VERSION ?= 2.338.2
+RUNNER_VERSION ?= 2.339.0
 API_PORT     ?= 8080
 
 .PHONY: help setup up down restart logs ps deploy rebuild update runner-image \
