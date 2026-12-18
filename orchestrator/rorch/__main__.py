@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from types import FrameType
 
 from rorch import hostmetrics, server
+from rorch.aged_runners import DrainingDockerClient
 from rorch.config import (
     PoolConfig,
     load_ci_container_max_age,
@@ -21,7 +22,7 @@ from rorch.config import (
     load_max_total_runners,
     validate_pools,
 )
-from rorch.docker_client import ORCHESTRATOR_CONTAINER, DockerClient
+from rorch.docker_client import ORCHESTRATOR_CONTAINER
 from rorch.errors import DockerInventoryError
 from rorch.federation import Federation, build_snapshot, create_peer_app
 from rorch.gitea_client import ForgeClients
@@ -65,7 +66,7 @@ class Runtime:
     resolver: ConfigResolver
     github: GitHubClient
     forge: ForgeClients
-    docker: DockerClient
+    docker: DrainingDockerClient
     scaler: PoolScaler
     federation: Federation | None = None
 
@@ -153,7 +154,7 @@ def _build_runtime() -> Runtime:
         rate_limit_reserve=rate_limit_reserve, max_concurrent_requests=github_concurrency
     )
     forge = ForgeClients(github, max_concurrent_requests=github_concurrency)
-    docker = DockerClient(
+    docker = DrainingDockerClient(
         store=store,
         registration_token=forge.registration_token,
         main_jit_config=github.create_main_jit_config,
@@ -360,6 +361,7 @@ def _submit_pool_ticks(scaler: PoolScaler, effective: EffectiveConfig, lanes: Ti
 
 def _cleanup(runtime: Runtime, effective: EffectiveConfig) -> None:
     try:
+        # GitHub's runner DELETE is forced removal. It can race a new assignment.
         runtime.docker.cleanup_aged(
             GLOBAL_CONTAINER_PREFIX,
             effective.max_runner_lifetime,

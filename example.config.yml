@@ -14,10 +14,10 @@
 # 0 = unlimited.
 max_total_runners: 0
 
-# Backstop: reap idle runner containers after this many minutes of container age.
-# Busy runners have a separate 360-minute container age limit, including runners
-# previously seen busy whose processes cannot be inspected. After the applicable
-# limit, a failed inspection gets one retry.
+# Backstop: age in minutes at which an idle runner becomes eligible for cleanup.
+# Force-removal starts at 360 minutes. For longer idle limits, an idle GitHub runner
+# stays up, and an idle Gitea runner is eligible for force-removal at the longer limit.
+# Process inspection failures get one retry.
 # 0 = disable both age limits.
 max_runner_lifetime: 0
 
