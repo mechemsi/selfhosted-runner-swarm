@@ -5,6 +5,6 @@
 # .github/workflows/php-refresh.yml bumps these when sury publishes a newer
 # patch release. Its fix(runner) commit makes the next rorch release, so every
 # PHP security release reaches the runners with a rorch patch version.
-8.3.37
-8.4.28
-8.5.13
+8.3.38
+8.4.29
+8.5.14
