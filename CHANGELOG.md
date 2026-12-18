@@ -1,3 +1,9 @@
+## [1.8.7](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.6...v1.8.7) (2026-12-18)
+
+### Bug Fixes
+
+* **runner:** PHP 8.3.38, 8.4.29, 8.5.14 ([#81](https://github.com/mechemsi/selfhosted-runner-swarm/issues/81)) ([f3fe5fc](https://github.com/mechemsi/selfhosted-runner-swarm/commit/f3fe5fc828349ee3b191f7268e1eb95e58f8d732))
+
 ## [1.8.6](https://github.com/mechemsi/selfhosted-runner-swarm/compare/v1.8.5...v1.8.6) (2026-12-16)
 
 ### Bug Fixes
