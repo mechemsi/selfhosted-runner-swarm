@@ -8,6 +8,10 @@ import pytest
 from rorch.config import PoolConfig
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "regression: previously reported failures")
+
+
 @pytest.fixture
 def pool() -> PoolConfig:
     """A minimal pool config for testing."""

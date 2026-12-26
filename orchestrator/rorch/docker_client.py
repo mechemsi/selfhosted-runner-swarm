@@ -465,7 +465,6 @@ class DockerClient:
         if max_minutes <= 0:
             self._aged_uninspected.clear()
             self._aged_busy_spared.clear()
-            return
 
         deadline = time.monotonic() + AGED_CLEANUP_TIMEOUT
         candidates = self._aged_candidates(prefix, max_minutes, exclude)
@@ -489,6 +488,8 @@ class DockerClient:
     def _aged_candidates(
         self, prefix: str, max_minutes: int, exclude: frozenset[str]
     ) -> dict[str, float] | None:
+        if max_minutes <= 0:
+            return {}
         out, code = self._capture(
             [
                 "ps",
@@ -532,7 +533,7 @@ class DockerClient:
 
         if running_job is False:
             if minutes >= idle_limit:
-                return EVENT_AGED_KILL, f"exceeded {idle_limit}m lifetime ceiling"
+                return self._aged_idle_removal(name, idle_limit)
             return None
 
         was_busy = name in self._aged_busy_spared
@@ -550,6 +551,9 @@ class DockerClient:
         self._aged_uninspected.add(name)
         log.info("Aged: sparing %s for one tick after a failed process inspection", name)
         return None
+
+    def _aged_idle_removal(self, name: str, idle_limit: int) -> tuple[str, str] | None:
+        return EVENT_AGED_KILL, f"exceeded {idle_limit}m lifetime ceiling"
 
     def _reap_aged(self, name: str, minutes: float, idle_limit: int) -> None:
         removal = self._aged_removal(name, minutes, idle_limit)

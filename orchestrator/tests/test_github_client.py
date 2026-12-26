@@ -4,6 +4,7 @@
 """Tests for GitHub API repository discovery."""
 
 import io
+import json
 import threading
 import time
 import urllib.error
@@ -17,6 +18,7 @@ import pytest
 from rorch.config import PoolConfig
 from rorch.errors import GitHubRateLimitError
 from rorch.github_client import GitHubClient
+from rorch.github_drain import drain_github_runner
 from rorch.protocols import JobInfo, RunnerInfo
 
 
@@ -128,6 +130,79 @@ def _response(data: bytes, headers: dict[str, str], status: int = 200) -> MagicM
     response.headers = headers
     response.read.return_value = data
     return response
+
+
+class TestDrainRunner:
+    @staticmethod
+    def _runner(name: str, busy: bool | None = False) -> MagicMock:
+        data = {"runners": [{"id": 42, "name": name, "busy": busy}], "total_count": 1}
+        return _response(json.dumps(data).encode(), {})
+
+    @pytest.mark.regression
+    @pytest.mark.parametrize("delete_status", [204, 422])
+    def test_uses_deregistration_result_for_an_idle_runner(
+        self, pool: PoolConfig, delete_status: int
+    ) -> None:
+        name = f"{pool.container_prefix}-cafe0123"
+        delete = (
+            _response(b"", {}, status=204)
+            if delete_status == 204
+            else urllib.error.HTTPError("", 422, "Runner is still running a job", {}, None)
+        )
+
+        with patch("urllib.request.urlopen", side_effect=[self._runner(name), delete]) as api:
+            assert drain_github_runner(GitHubClient(), name, [pool]) is (delete_status == 204)
+
+        request, deletion = (call.args[0] for call in api.call_args_list)
+        assert request.selector == f"{pool.api_runners_path}?name={name}"
+        assert (deletion.method, deletion.selector) == ("DELETE", f"{pool.api_runners_path}/42")
+
+    @pytest.mark.parametrize("busy", [True, None])
+    def test_keeps_runners_without_a_confirmed_idle_registration(
+        self, pool: PoolConfig, busy: bool | None
+    ) -> None:
+        name = f"{pool.container_prefix}-cafe0123"
+        with patch("urllib.request.urlopen", return_value=self._runner(name, busy)) as api:
+            assert drain_github_runner(GitHubClient(), name, [pool]) is False
+
+        api.assert_called_once()
+
+    def test_resolves_repository_scope_for_personal_runner(self, personal_pool: PoolConfig) -> None:
+        repo = "repo-with-dashes"
+        name = f"{personal_pool.for_repository(repo).container_prefix}-cafe0123"
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[self._runner(name), _response(b"", {}, status=204)],
+        ) as api:
+            assert drain_github_runner(GitHubClient(), name, [personal_pool])
+
+        deletion = api.call_args.args[0]
+        assert deletion.selector == f"/repos/{personal_pool.owner}/{repo}/actions/runners/42"
+
+    def test_keeps_runners_in_an_ambiguous_scope(
+        self, pool: PoolConfig, personal_pool: PoolConfig
+    ) -> None:
+        pool = replace(pool, name=f"{personal_pool.name}-other-repo")
+        name = f"{pool.container_prefix}-cafe0123"
+
+        with patch("urllib.request.urlopen") as api:
+            assert drain_github_runner(GitHubClient(), name, [personal_pool, pool]) is False
+
+        api.assert_not_called()
+
+    def test_uses_the_trusted_group_to_find_the_jit_runner(self, pool: PoolConfig) -> None:
+        pool = replace(pool, main_runner_group_id=12)
+        name = f"{pool.container_prefix}-cafe0123"
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[self._runner(name), _response(b"", {}, status=204)],
+        ) as api:
+            assert drain_github_runner(GitHubClient(), name, [pool])
+
+        request, deletion = (call.args[0] for call in api.call_args_list)
+        org_path = f"/orgs/{pool.owner}/actions"
+        assert request.selector == f"{org_path}/runner-groups/12/runners?per_page=100&page=1"
+        assert deletion.selector == f"{org_path}/runners/42"
 
 
 class TestReadRetries:
